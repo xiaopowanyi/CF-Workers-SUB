@@ -14,6 +14,7 @@
 1. **原生 Clash (Mihomo) 配置生成：** 
    - 自动生成标准规范的 Clash / Mihomo YAML 配置文件。
    - 包含科学策略组：`节点选择`、`♻️ 自动选择`（url-test 延迟选优）、`🔯 故障转移`、`全球直连`、`全球拦截`、`🐟 漏网之鱼` 等。
+   - 支持通过 `dialer-proxy:// 节点A名称,节点B名称#生成的节点名称` 生成链式中转节点；仅在 Clash / Mihomo 配置中生效，无效或循环规则会被忽略。
    - **支持自定义规则配置文件 (SUBCONFIG)**：支持在后台管理页面自由选择预设或填写任何远程 `.ini` 规则集链接（如 `my.ini` 或 ACL4SSR 系列），自动生成对应的 `rule-providers` 与分流规则。
 2. **原生 Base64 订阅生成：**
    - 将所有汇聚的自建节点和远程订阅解码后重新整合成纯净的 Base64 订阅链接，兼容 v2rayN、v2rayNG、Shadowrocket、NekoBox 等。
@@ -76,3 +77,13 @@
 - **指定规则配置**：`https://你的域名/auto?clash&config=https://.../custom.ini`
 - **指定/切换覆写配置**：`https://你的域名/auto?clash&override=https://.../override.yaml`（简写 `&ov=...`）
 - **临时禁用覆写**：`https://你的域名/auto?clash&override=none`
+
+### 节点链式中转（仅 Clash / Mihomo）
+
+在节点与机场订阅列表中，节点链接或订阅链接之外单独增加一行：
+
+```text
+dialer-proxy:// 节点A名称,节点B名称#生成的节点名称
+```
+
+例如 `dialer-proxy:// 节点A,节点B#A经B` 会保留节点 A，并额外生成名为 `A经B` 的节点。该节点复制 A 的参数，通过 B 节点中转，最终仍由 A 落地。A、B 名称按聚合后输出的节点名称匹配。省略 `#生成的节点名称` 时仍会生成新节点，名称默认为 `A名称-B所在地区码`，例如 `A名称-HK`；A 不会被修改。无法识别地区码、节点不存在、格式错误、生成名称冲突或规则形成循环时，对应规则会被忽略，不影响其他有效规则和订阅生成。Base64 订阅会忽略此指令并保持原有输出。Mihomo 的 `dialer-proxy` 字段语义见[官方文档](https://wiki.metacubex.one/en/config/proxies/dialer-proxy/)。

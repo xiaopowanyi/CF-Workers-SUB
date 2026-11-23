@@ -12,6 +12,7 @@ const DEFAULT_FILENAME = 'CF-Workers-SUB';
 const DEFAULT_SUB_UPDATE_TIME = 6;
 const DEFAULT_TOTAL = 99; // TB
 const DEFAULT_TIMESTAMP = 4102329600000; // 2099-12-31
+const DIALER_PROXY_PREFIX = 'dialer-proxy://';
 
 // 默认自建节点与订阅链接常量
 const DEFAULT_MAIN_DATA = `
@@ -161,9 +162,12 @@ export default {
 		const allLines = await parseTextLines(currentMainData);
 		const directNodes = [];
 		const remoteSubUrls = [];
+		const dialerProxyDirectives = [];
 
 		for (const line of allLines) {
-			if (line.toLowerCase().startsWith('http://') || line.toLowerCase().startsWith('https://')) {
+			if (line.toLowerCase().startsWith(DIALER_PROXY_PREFIX)) {
+				dialerProxyDirectives.push(line);
+			} else if (line.toLowerCase().startsWith('http://') || line.toLowerCase().startsWith('https://')) {
 				remoteSubUrls.push(line);
 			} else {
 				directNodes.push(line);
@@ -215,6 +219,11 @@ export default {
 			outputFormat = 'base64';
 		} else if (userAgent.includes('clash') || userAgent.includes('meta') || userAgent.includes('mihomo') || userAgent.includes('stash')) {
 			outputFormat = 'clash';
+		}
+
+		// dialer-proxy 指令只作用于 Clash / Mihomo 配置；Base64 订阅保持原有行为。
+		if (outputFormat === 'clash') {
+			applyDialerProxyDirectives(allNodes, dialerProxyDirectives);
 		}
 
 		// 构建响应头
@@ -856,6 +865,77 @@ export function processNodes(rawNodes) {
 	return unique;
 }
 
+function applyDialerProxyDirectives(nodes, directives) {
+	if (!directives || directives.length === 0) return;
+
+	const nodeByName = new Map(nodes.map(node => [node.name, node]));
+	const rulesByOutputName = new Map();
+	const conflictedNames = new Set();
+
+	for (const directive of directives) {
+		let value = directive.slice(DIALER_PROXY_PREFIX.length).trim();
+		let outputName = '';
+		const aliasSeparator = value.lastIndexOf('#');
+		if (aliasSeparator !== -1) {
+			outputName = value.slice(aliasSeparator + 1).trim();
+			value = value.slice(0, aliasSeparator).trim();
+			if (!outputName) continue;
+		}
+
+		const commaIndex = value.indexOf(',');
+		if (commaIndex <= 0 || commaIndex === value.length - 1 || value.indexOf(',', commaIndex + 1) !== -1) continue;
+
+		const targetName = value.slice(0, commaIndex).trim();
+		const dialerName = value.slice(commaIndex + 1).trim();
+		if (!targetName || !dialerName || targetName === dialerName) continue;
+		if (!nodeByName.has(targetName) || !nodeByName.has(dialerName)) continue;
+
+		if (!outputName) {
+			const regionCode = getNodeRegionCode(dialerName);
+			if (!regionCode) continue;
+			outputName = `${targetName}-${regionCode}`;
+		}
+
+		const finalName = outputName;
+		if (nodeByName.has(finalName)) continue;
+		if (conflictedNames.has(finalName)) continue;
+
+		const existingRule = rulesByOutputName.get(finalName);
+		if (existingRule && (existingRule.targetName !== targetName || existingRule.dialerName !== dialerName)) {
+			rulesByOutputName.delete(finalName);
+			conflictedNames.add(finalName);
+		} else {
+			rulesByOutputName.set(finalName, { targetName, dialerName });
+		}
+	}
+
+	// 循环关系中的规则不应用；不影响指向循环外节点的其他规则。
+	const mappings = new Map([...rulesByOutputName].map(([name, rule]) => [name, rule.dialerName]));
+	const cyclicNames = new Set();
+	for (const startName of mappings.keys()) {
+		const path = [];
+		const seenAt = new Map();
+		let currentName = startName;
+		while (mappings.has(currentName)) {
+			if (seenAt.has(currentName)) {
+				for (let i = seenAt.get(currentName); i < path.length; i++) {
+					cyclicNames.add(path[i]);
+				}
+				break;
+			}
+			seenAt.set(currentName, path.length);
+			path.push(currentName);
+			currentName = mappings.get(currentName);
+		}
+	}
+
+	for (const name of cyclicNames) rulesByOutputName.delete(name);
+	for (const [finalName, rule] of rulesByOutputName) {
+		const sourceNode = nodeByName.get(rule.targetName);
+		nodes.push({ ...sourceNode, name: finalName, dialerProxy: rule.dialerName });
+	}
+}
+
 // ==========================================
 // 3. 远程 Clash YAML 订阅节点提取器
 // ==========================================
@@ -1482,6 +1562,27 @@ const REGION_PATTERNS = {
 	'法国': /法|fr|france|巴黎|🇫🇷/i,
 };
 
+const REGION_CODE_PATTERNS = [
+	['HK', /香港|港|hong\s*kong|🇭🇰|(^|[^a-z])hk([^a-z]|$)/i],
+	['TW', /台湾|台灣|台北|新北|taiwan|taipei|🇹🇼|(^|[^a-z])tw([^a-z]|$)/i],
+	['SG', /新加坡|狮城|singapore|🇸🇬|(^|[^a-z])sg([^a-z]|$)/i],
+	['JP', /日本|东京|大阪|埼玉|japan|tokyo|osaka|🇯🇵|(^|[^a-z])jp([^a-z]|$)/i],
+	['US', /美国|洛杉矶|硅谷|纽约|波特兰|西雅图|达拉斯|圣何塞|united\s+states|america|usa|🇺🇸|(^|[^a-z])us([^a-z]|$)/i],
+	['DE', /德国|法兰克福|柏林|germany|frankfurt|berlin|🇩🇪|(^|[^a-z])de([^a-z]|$)/i],
+	['UK', /英国|伦敦|britain|united\s+kingdom|🇬🇧|(^|[^a-z])(uk|gb)([^a-z]|$)/i],
+	['KR', /韩国|首尔|春川|korea|seoul|🇰🇷|(^|[^a-z])kr([^a-z]|$)/i],
+	['CA', /加拿大|多伦多|温哥华|canada|toronto|vancouver|🇨🇦|(^|[^a-z])ca([^a-z]|$)/i],
+	['AU', /澳大利亚|悉尼|墨尔本|australia|sydney|melbourne|🇦🇺|(^|[^a-z])au([^a-z]|$)/i],
+	['FR', /法国|巴黎|france|paris|🇫🇷|(^|[^a-z])fr([^a-z]|$)/i],
+];
+
+function getNodeRegionCode(nodeName) {
+	for (const [code, pattern] of REGION_CODE_PATTERNS) {
+		if (pattern.test(nodeName)) return code;
+	}
+	return '';
+}
+
 function matchNodesByRegion(nodes, groupName) {
 	let pattern = null;
 	for (const [reg, regExp] of Object.entries(REGION_PATTERNS)) {
@@ -1595,6 +1696,7 @@ export function proxyToClashYaml(p) {
 	lines.push(`    type: ${p.type}`);
 	lines.push(`    server: ${JSON.stringify(p.server)}`);
 	lines.push(`    port: ${p.port}`);
+	if (p.dialerProxy) lines.push(`    dialer-proxy: ${JSON.stringify(p.dialerProxy)}`);
 
 	// udp 属性：仅在节点显式指定或默认支持时生成，支持按节点配置设置
 	if (p.udp !== undefined) {
@@ -3508,12 +3610,13 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 
 		<div class="editor-header">
 			<div class="editor-stats">
-				<span class="editor-stat-item" id="nodeCount">📦 节点链接: 0 行</span>
+				<span class="editor-stat-item" id="nodeCount">📦 节点/订阅: 0 行</span>
 				<span class="editor-stat-item" id="charCount">🔤 字符数: 0</span>
 			</div>
 		</div>
 
 		<textarea class="editor-textarea" id="content" placeholder="每行填写一个自建节点链接 (vless://, vmess://, trojan://, ss://, hy2://) 或机场远程订阅链接 (支持 Base64 / Clash YAML / 明文链接)..." oninput="updateStats()">${content}</textarea>
+		<p style="margin:8px 0 0;color:var(--text-muted);font-size:13px;">Clash / Mihomo 链式中转格式：<code>dialer-proxy:// 节点A名称,节点B名称#生成的节点名称</code>。始终新增节点并保留 A；省略 <code>#名称</code> 时默认命名为 <code>A名称-B地区码</code>。无效规则会被忽略，Base64 订阅不处理此行。</p>
 
 		<div class="action-bar">
 			<button class="save-btn" id="saveBtn" onclick="saveData()">
@@ -3613,7 +3716,8 @@ function applyOverridePreset(val) {
 function updateStats() {
 	const text = document.getElementById('content').value;
 	const lines = text.split('\\n').map(l => l.trim()).filter(l => l && !l.startsWith('#'));
-	document.getElementById('nodeCount').textContent = '📦 有效节点/链接: ' + lines.length + ' 条';
+	const nodeLines = lines.filter(l => !l.toLowerCase().startsWith('dialer-proxy://'));
+	document.getElementById('nodeCount').textContent = '📦 节点/订阅: ' + nodeLines.length + ' 条';
 	document.getElementById('charCount').textContent = '🔤 字符数: ' + text.length;
 }
 
