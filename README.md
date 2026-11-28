@@ -15,6 +15,8 @@
    - 自动生成标准规范的 Clash / Mihomo YAML 配置文件。
    - 包含科学策略组：`节点选择`、`♻️ 自动选择`（url-test 延迟选优）、`🔯 故障转移`、`全球直连`、`全球拦截`、`🐟 漏网之鱼` 等。
    - 支持通过 `dialer-proxy:// 节点A名称,节点B名称#生成的节点名称` 生成链式中转节点；仅在 Clash / Mihomo 配置中生效，无效或循环规则会被忽略。
+   - 支持通过 `cfip:// 匹配条件 => 优选IP1#别名1, 优选IP2#别名2` 为 CDN 节点扩展 Cloudflare 优选 IP（同时保留原 `sni`、`host` 与 `alpn`），**同时作用于 Clash 与 Base64 / Loon 订阅**。
+   - 完整保留节点 `alpn`（如 `alpn=http%2F1.1`）、`fp`（`client-fingerprint`）与 `udp` 参数，支持 URI、Clash YAML（含多行与行内数组列表）及 Base64 双向往返。
    - **支持自定义规则配置文件 (SUBCONFIG)**：支持在后台管理页面自由选择预设或填写任何远程 `.ini` 规则集链接（如 `my.ini` 或 ACL4SSR 系列），自动生成对应的 `rule-providers` 与分流规则。
 2. **原生 Base64 订阅生成：**
    - 将所有汇聚的自建节点和远程订阅解码后重新整合成纯净的 Base64 订阅链接，兼容 v2rayN、v2rayNG、Shadowrocket、NekoBox 等。
@@ -87,3 +89,16 @@ dialer-proxy:// 节点A名称,节点B名称#生成的节点名称
 ```
 
 例如 `dialer-proxy:// 节点A,节点B#A经B` 会保留节点 A，并额外生成名为 `A经B` 的节点。该节点复制 A 的参数，通过 B 节点中转，最终仍由 A 落地。A、B 名称按聚合后输出的节点名称匹配。省略 `#生成的节点名称` 时仍会生成新节点，名称默认为 `A名称-B所在地区码`，例如 `A名称-HK`；A 不会被修改。无法识别地区码、节点不存在、格式错误、生成名称冲突或规则形成循环时，对应规则会被忽略，不影响其他有效规则和订阅生成。Base64 订阅会忽略此指令并保持原有输出。Mihomo 的 `dialer-proxy` 字段语义见[官方文档](https://wiki.metacubex.one/en/config/proxies/dialer-proxy/)。
+
+### Cloudflare 优选 IP 扩展（Clash 与 Base64 / Loon 通用）
+
+在节点列表中单独增加一行：
+
+```text
+cfip:// 节点或域名匹配 => 优选IP1#别名1, 优选IP2:端口#别名2
+```
+
+- 默认保留原节点，并为每个匹配到的节点按指定优选 IP（支持 IPv4、带括号 `[IPv6]:端口` 及优选域名）生成克隆节点，自动继承原 `sni`、WebSocket `Host` 请求头、`alpn` 与 `fp`（若原节点省略了 `sni` / `host`，会自动从原 `server` 补全）。
+- 在指令前加上 `replace:`（例如 `cfip:// replace: sg.example.com => 104.16.0.1#移动, 172.67.0.1#电信`）可在生成优选节点后移除原节点。
+- 省略 `匹配条件 =>`（如 `cfip:// 104.16.0.1#CF1, 104.16.0.2#CF2`）时，自动匹配所有开启 TLS 的 WS/gRPC/H2 CDN 节点（跳过 Reality/SS/SSR/直连节点）。
+- 与 `dialer-proxy://` 不同，`cfip://` 对 `?clash` 和 `?b64` 订阅**同时生效**，便于 iPhone Loon 等通过 Base64 订阅同步获取优选节点。

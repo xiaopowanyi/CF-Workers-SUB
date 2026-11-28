@@ -37,7 +37,9 @@ import worker, {
     applyYamlOverride,
     loadOverrideConfig,
     sanitizeDnsFakeIpFilter,
-    getRequestHeadersForUrl
+    getRequestHeadersForUrl,
+    parseAlpnValue,
+    applyCfipDirectives
 } from '../_worker.js';
 
 test('Extract rule provider name from URL and deduplicate', () => {
@@ -1229,6 +1231,119 @@ test('dumpYaml quotes scalars starting with special characters like * and + to p
     assert.ok(dumped.includes('time.*.com'), 'contains time.*.com');
     assert.ok(dumped.includes('normal.domain.com'), 'contains unquoted normal domain');
     assert.ok(!dumped.includes('- *'), 'never emits unquoted alias reference');
+});
+
+test('ALPN parsing, Clash YAML serialization, block/inline YAML round-trip, and nodeToUri fidelity', () => {
+    assert.deepEqual(parseAlpnValue('http%2F1.1'), ['http/1.1']);
+    assert.deepEqual(parseAlpnValue('h2, http/1.1'), ['h2', 'http/1.1']);
+    assert.deepEqual(parseAlpnValue('[h2, "http/1.1"]'), ['h2', 'http/1.1']);
+
+    // 1. Trojan from caddy-trojan with alpn=http%2F1.1 & fp=chrome & type=ws
+    const trojanUri = 'trojan://pwd123@sg.example.com:443?sni=sg.example.com&fp=chrome&alpn=http%2F1.1&type=ws&path=%2Fws&host=sg.example.com&udp=1#Oracle-SG';
+    const trojanNode = parseNode(trojanUri);
+    assert.ok(trojanNode);
+    assert.deepEqual(trojanNode.alpn, ['http/1.1']);
+    assert.equal(trojanNode.clientFingerprint, 'chrome');
+    assert.equal(trojanNode.udp, true);
+
+    const trojanYaml = proxyToClashYaml(trojanNode);
+    assert.ok(trojanYaml.includes('    alpn:\n      - http/1.1'));
+    assert.ok(trojanYaml.includes('    client-fingerprint: chrome'));
+
+    // 2. Round-trip back from Clash YAML block list (including following node so indent splitting works)
+    const clashDoc = `
+proxies:
+${trojanYaml}
+  - {name: "Inline-VLESS", type: vless, server: inline.example.com, port: 443, uuid: "uuid-1", tls: true, alpn: [h2, http/1.1], client-fingerprint: firefox, network: ws, ws-opts: {path: "/vws", headers: {Host: "inline.example.com"}}}
+`;
+    const parsedFromClash = parseClashProxies(clashDoc);
+    assert.equal(parsedFromClash.length, 2);
+    assert.deepEqual(parsedFromClash[0].alpn, ['http/1.1']);
+    assert.equal(parsedFromClash[0].wsOpts?.path, '/ws');
+    assert.deepEqual(parsedFromClash[1].alpn, ['h2', 'http/1.1']);
+    assert.equal(parsedFromClash[1].clientFingerprint, 'firefox');
+    assert.equal(parsedFromClash[1].wsOpts?.path, '/vws');
+    assert.equal(parsedFromClash[1].wsOpts?.headers?.Host, 'inline.example.com');
+
+    // 3. Reconstruct URIs when rawUri is absent (must keep alpn, fp, udp)
+    const reconstructedTrojan = nodeToUri(parsedFromClash[0]);
+    const reparsedTrojan = parseTrojan(reconstructedTrojan);
+    assert.deepEqual(reparsedTrojan.alpn, ['http/1.1']);
+    assert.equal(reparsedTrojan.clientFingerprint, 'chrome');
+    assert.equal(reparsedTrojan.udp, true);
+
+    const reconstructedVless = nodeToUri(parsedFromClash[1]);
+    const reparsedVless = parseVless(reconstructedVless);
+    assert.deepEqual(reparsedVless.alpn, ['h2', 'http/1.1']);
+    assert.equal(reparsedVless.clientFingerprint, 'firefox');
+
+    // 4. Omit ALPN when node does not specify one
+    const plainTrojan = parseTrojan('trojan://pwd@1.2.3.4:443#No-ALPN');
+    assert.equal(plainTrojan.alpn, undefined);
+    assert.ok(!proxyToClashYaml(plainTrojan).includes('alpn:'));
+});
+
+test('cfip:// directive expands CDN nodes for both Clash and Base64/Loon while preserving SNI/Host/ALPN', async () => {
+    const mockEnv = {
+        TOKEN: 'cfiptoken',
+        OVERRIDE: 'none',
+        LINK: [
+            // Deliberately omit explicit sni & host on CDN trojan to verify origin server inference
+            'trojan://secret1@sg.528529.xyz:443?fp=chrome&alpn=http%2F1.1&type=ws&path=%2Fws-secret&udp=1#🇸🇬 新加坡CDN',
+            // Direct TLS Trojan (tcp, no ws) - should be skipped by implicit cfip://
+            'trojan://secret2@direct.528529.xyz:443?fp=chrome&alpn=http%2F1.1#🇯🇵 日本直连',
+            // Expand specific host + IPv6 preferred IP
+            'cfip:// sg.528529.xyz => 104.16.0.1#移动优选, [2606:4700::1]:2053#IPv6优选'
+        ].join('\n')
+    };
+
+    // 1. Clash output contains original + expanded nodes with alpn, sni, Host
+    const resClash = await worker.fetch(new Request('https://mysub.workers.dev/cfiptoken?clash'), mockEnv);
+    assert.equal(resClash.status, 200);
+    const clashYaml = await resClash.text();
+    assert.ok(clashYaml.includes('🇸🇬 新加坡CDN-移动优选'));
+    assert.ok(clashYaml.includes('server: "104.16.0.1"'));
+    assert.ok(clashYaml.includes('sni: "sg.528529.xyz"'));
+    assert.ok(clashYaml.includes('Host: "sg.528529.xyz"'));
+    assert.ok(clashYaml.includes('🇸🇬 新加坡CDN-IPv6优选'));
+    assert.ok(clashYaml.includes('server: "2606:4700::1"'));
+    assert.ok(clashYaml.includes('port: 2053'));
+    assert.ok(clashYaml.includes('      - http/1.1'));
+    assert.ok(!clashYaml.includes('🇯🇵 日本直连-移动优选'));
+
+    // 2. Base64 output (used by Loon) also contains expanded preferred-IP URIs with all params intact
+    const resB64 = await worker.fetch(new Request('https://mysub.workers.dev/cfiptoken?b64'), mockEnv);
+    assert.equal(resB64.status, 200);
+    const lines = base64Decode(await resB64.text()).trim().split('\n');
+    assert.equal(lines.length, 4); // 2 originals + 2 CF clones
+
+    const mobileNode = parseNode(lines.find(l => l.includes(encodeURIComponent('移动优选'))));
+    assert.ok(mobileNode);
+    assert.equal(mobileNode.server, '104.16.0.1');
+    assert.equal(mobileNode.port, 443);
+    assert.equal(mobileNode.sni, 'sg.528529.xyz');
+    assert.equal(mobileNode.wsOpts?.headers?.Host, 'sg.528529.xyz');
+    assert.equal(mobileNode.wsOpts?.path, '/ws-secret');
+    assert.deepEqual(mobileNode.alpn, ['http/1.1']);
+    assert.equal(mobileNode.clientFingerprint, 'chrome');
+    assert.equal(mobileNode.udp, true);
+
+    const v6Node = parseNode(lines.find(l => l.includes(encodeURIComponent('IPv6优选'))));
+    assert.ok(v6Node);
+    assert.equal(v6Node.server, '2606:4700::1');
+    assert.equal(v6Node.port, 2053);
+
+    // 3. Implicit wildcard & replace: mode unit test
+    const nodes = [
+        parseNode('trojan://p1@cdn.example.com:443?type=ws&path=%2Fws&alpn=http%2F1.1#HK-CDN'),
+        parseNode('trojan://p2@direct.example.com:443#HK-Direct')
+    ];
+    applyCfipDirectives(nodes, ['cfip:// replace: 104.17.0.1#CF1, 172.67.0.1#CF2']);
+    assert.equal(nodes.length, 3); // HK-CDN replaced by 2 clones; HK-Direct untouched
+    assert.ok(nodes.some(n => n.name === 'HK-Direct' && n.server === 'direct.example.com'));
+    assert.ok(nodes.some(n => n.name === 'HK-CDN-CF1' && n.server === '104.17.0.1' && n.sni === 'cdn.example.com'));
+    assert.ok(nodes.some(n => n.name === 'HK-CDN-CF2' && n.server === '172.67.0.1' && n.wsOpts?.headers?.Host === 'cdn.example.com'));
+    assert.ok(!nodes.some(n => n.name === 'HK-CDN'));
 });
 
 

@@ -13,6 +13,7 @@ const DEFAULT_SUB_UPDATE_TIME = 6;
 const DEFAULT_TOTAL = 99; // TB
 const DEFAULT_TIMESTAMP = 4102329600000; // 2099-12-31
 const DIALER_PROXY_PREFIX = 'dialer-proxy://';
+const CFIP_PREFIX = 'cfip://';
 
 // 默认自建节点与订阅链接常量
 const DEFAULT_MAIN_DATA = `
@@ -163,11 +164,15 @@ export default {
 		const directNodes = [];
 		const remoteSubUrls = [];
 		const dialerProxyDirectives = [];
+		const cfipDirectives = [];
 
 		for (const line of allLines) {
-			if (line.toLowerCase().startsWith(DIALER_PROXY_PREFIX)) {
+			const lowerLine = line.toLowerCase();
+			if (lowerLine.startsWith(CFIP_PREFIX)) {
+				cfipDirectives.push(line);
+			} else if (lowerLine.startsWith(DIALER_PROXY_PREFIX)) {
 				dialerProxyDirectives.push(line);
-			} else if (line.toLowerCase().startsWith('http://') || line.toLowerCase().startsWith('https://')) {
+			} else if (lowerLine.startsWith('http://') || lowerLine.startsWith('https://')) {
 				remoteSubUrls.push(line);
 			} else {
 				directNodes.push(line);
@@ -210,6 +215,9 @@ export default {
 
 		// 聚合所有节点并去重规范化
 		const allNodes = processNodes([...parsedDirectNodes, ...clashParsedProxies]);
+
+		// 应用 Cloudflare 优选 IP 扩展指令（同时作用于 Clash / Mihomo 与 Base64 / Loon 订阅）
+		applyCfipDirectives(allNodes, cfipDirectives);
 
 		// 判断请求格式：只支持 clash 与 base64
 		let outputFormat = 'base64';
@@ -318,6 +326,24 @@ function safeDecodeURIComponent(str) {
 // 2. 统一多协议节点解析器（严格按填写的节点信息解析，不赋默认值）
 // ==========================================
 
+export function parseAlpnValue(raw) {
+	if (!raw) return [];
+	let items = [];
+	if (Array.isArray(raw)) {
+		items = raw;
+	} else {
+		let str = String(raw).trim();
+		if (!str) return [];
+		if (str.startsWith('[') && str.endsWith(']')) {
+			str = str.slice(1, -1);
+		}
+		items = str.split(',');
+	}
+	return items
+		.map(item => safeDecodeURIComponent(String(item).trim()).replace(/^['"]|['"]$/g, '').trim())
+		.filter(Boolean);
+}
+
 export function parseVless(rawUri, envScv = false) {
 	const match = rawUri.match(/^vless:\/\/([^@]+)@(\[[^\]]+\]|[^:?#]+):([0-9]+)(\?[^#]*)?(#.*)?$/i);
 	if (!match) return null;
@@ -337,6 +363,7 @@ export function parseVless(rawUri, envScv = false) {
 	const net = (searchParams.get('type') || '').toLowerCase();
 	const sni = searchParams.get('sni') || searchParams.get('peer') || '';
 	const fp = searchParams.get('fp') || searchParams.get('client-fingerprint') || '';
+	const alpn = parseAlpnValue(searchParams.get('alpn'));
 
 	const proxy = {
 		name,
@@ -354,6 +381,7 @@ export function parseVless(rawUri, envScv = false) {
 	if (isTls) proxy.tls = true;
 	if (sni) proxy.sni = sni;
 	if (fp) proxy.clientFingerprint = fp;
+	if (alpn.length > 0) proxy.alpn = alpn;
 	if (searchParams.get('allowInsecure') === '1' || searchParams.get('insecure') === '1' || envScv) {
 		proxy.skipCertVerify = true;
 	}
@@ -424,6 +452,8 @@ export function parseVmess(rawUri, envScv = false) {
 		if (isTls) proxy.tls = true;
 		if (item.sni || item.host) proxy.sni = item.sni || item.host;
 		if (fp) proxy.clientFingerprint = fp;
+		const alpn = parseAlpnValue(item.alpn);
+		if (alpn.length > 0) proxy.alpn = alpn;
 		if (envScv || item.skipCertVerify === true) proxy.skipCertVerify = true;
 
 		if (net && net !== 'tcp') {
@@ -464,6 +494,7 @@ export function parseTrojan(rawUri, envScv = false) {
 	const sni = searchParams.get('sni') || searchParams.get('peer') || '';
 	const net = (searchParams.get('type') || '').toLowerCase();
 	const fp = searchParams.get('fp') || searchParams.get('client-fingerprint') || '';
+	const alpn = parseAlpnValue(searchParams.get('alpn'));
 
 	const proxy = {
 		name,
@@ -479,6 +510,7 @@ export function parseTrojan(rawUri, envScv = false) {
 	}
 	if (sni) proxy.sni = sni;
 	if (fp) proxy.clientFingerprint = fp;
+	if (alpn.length > 0) proxy.alpn = alpn;
 	if (searchParams.get('allowInsecure') === '1' || searchParams.get('insecure') === '1' || envScv) {
 		proxy.skipCertVerify = true;
 	}
@@ -666,6 +698,8 @@ export function parseHysteria2(rawUri) {
 	};
 
 	if (searchParams.get('sni')) proxy.sni = searchParams.get('sni');
+	const hy2Alpn = parseAlpnValue(searchParams.get('alpn'));
+	if (hy2Alpn.length > 0) proxy.alpn = hy2Alpn;
 	if (searchParams.get('insecure') === '1') proxy.skipCertVerify = true;
 
 	if (portStr.includes(',') || portStr.includes('-')) {
@@ -706,6 +740,8 @@ export function parseTuic(rawUri) {
 	};
 
 	if (searchParams.get('sni')) proxy.sni = searchParams.get('sni');
+	const tuicAlpn = parseAlpnValue(searchParams.get('alpn'));
+	if (tuicAlpn.length > 0) proxy.alpn = tuicAlpn;
 	if (searchParams.get('allow_insecure') === '1' || searchParams.get('insecure') === '1') {
 		proxy.skipCertVerify = true;
 	}
@@ -766,6 +802,7 @@ export function nodeToUri(node) {
 			sni: node.sni || "",
 			fp: node.clientFingerprint || ""
 		};
+		if (Array.isArray(node.alpn) && node.alpn.length > 0) vmessObj.alpn = node.alpn.join(',');
 		return `vmess://${base64Encode(JSON.stringify(vmessObj))}`;
 	}
 
@@ -777,6 +814,7 @@ export function nodeToUri(node) {
 		}
 		if (node.sni) params.set('sni', node.sni);
 		if (node.clientFingerprint) params.set('fp', node.clientFingerprint);
+		if (Array.isArray(node.alpn) && node.alpn.length > 0) params.set('alpn', node.alpn.join(','));
 		if (node.network) params.set('type', node.network);
 		if (node.wsOpts?.path) params.set('path', node.wsOpts.path);
 		if (node.wsOpts?.headers?.Host) params.set('host', node.wsOpts.headers.Host);
@@ -785,6 +823,9 @@ export function nodeToUri(node) {
 		if (node.realityOpts?.shortId) params.set('sid', node.realityOpts.shortId);
 		if (node.realityOpts?.spiderX) params.set('spx', node.realityOpts.spiderX);
 		if (node.flow) params.set('flow', node.flow);
+		if (node.udp === true) params.set('udp', '1');
+		else if (node.udp === false) params.set('udp', '0');
+		if (node.skipCertVerify) params.set('allowInsecure', '1');
 
 		return `vless://${node.uuid}@${host}:${node.port}?${params.toString()}#${encodeURIComponent(node.name)}`;
 	}
@@ -793,9 +834,14 @@ export function nodeToUri(node) {
 		const params = new URLSearchParams();
 		params.set('security', 'tls');
 		if (node.sni) params.set('sni', node.sni);
+		if (node.clientFingerprint) params.set('fp', node.clientFingerprint);
+		if (Array.isArray(node.alpn) && node.alpn.length > 0) params.set('alpn', node.alpn.join(','));
 		if (node.network) params.set('type', node.network);
 		if (node.wsOpts?.path) params.set('path', node.wsOpts.path);
 		if (node.wsOpts?.headers?.Host) params.set('host', node.wsOpts.headers.Host);
+		if (node.grpcOpts?.serviceName) params.set('serviceName', node.grpcOpts.serviceName);
+		if (node.udp === true) params.set('udp', '1');
+		else if (node.udp === false) params.set('udp', '0');
 		if (node.skipCertVerify) params.set('allowInsecure', '1');
 		return `trojan://${encodeURIComponent(node.password)}@${host}:${node.port}?${params.toString()}#${encodeURIComponent(node.name)}`;
 	}
@@ -819,6 +865,7 @@ export function nodeToUri(node) {
 	if (node.type === 'hysteria2') {
 		const params = new URLSearchParams();
 		if (node.sni) params.set('sni', node.sni);
+		if (Array.isArray(node.alpn) && node.alpn.length > 0) params.set('alpn', node.alpn.join(','));
 		if (node.skipCertVerify) params.set('insecure', '1');
 		if (node.obfs) {
 			params.set('obfs', node.obfs);
@@ -830,6 +877,7 @@ export function nodeToUri(node) {
 	if (node.type === 'tuic') {
 		const params = new URLSearchParams();
 		if (node.sni) params.set('sni', node.sni);
+		if (Array.isArray(node.alpn) && node.alpn.length > 0) params.set('alpn', node.alpn.join(','));
 		if (node.skipCertVerify) params.set('allow_insecure', '1');
 		if (node.congestionController) params.set('congestion_controller', node.congestionController);
 		if (node.udpRelayMode) params.set('udp_relay_mode', node.udpRelayMode);
@@ -936,6 +984,192 @@ function applyDialerProxyDirectives(nodes, directives) {
 	}
 }
 
+function parseCfipTarget(rawToken) {
+	const token = (rawToken || '').trim();
+	if (!token) return null;
+
+	let hostPort = token;
+	let label = '';
+	const hashIdx = token.lastIndexOf('#');
+	if (hashIdx !== -1) {
+		label = token.slice(hashIdx + 1).trim();
+		hostPort = token.slice(0, hashIdx).trim();
+	}
+	if (!hostPort) return null;
+
+	let host = '';
+	let port = null;
+	if (hostPort.startsWith('[')) {
+		const m = hostPort.match(/^\[([^\]]+)\](?::([0-9]+))?$/);
+		if (!m) return null;
+		host = m[1].trim();
+		port = m[2] ? parseInt(m[2], 10) : null;
+	} else {
+		const firstColon = hostPort.indexOf(':');
+		const lastColon = hostPort.lastIndexOf(':');
+		if (firstColon !== -1 && firstColon === lastColon) {
+			const maybePort = hostPort.slice(firstColon + 1);
+			if (!/^[0-9]+$/.test(maybePort)) return null;
+			host = hostPort.slice(0, firstColon).trim();
+			port = parseInt(maybePort, 10);
+		} else {
+			host = hostPort;
+		}
+	}
+
+	if (!host) return null;
+	if (port !== null && (Number.isNaN(port) || port < 1 || port > 65535)) return null;
+	return { host, port, label };
+}
+
+function isCdnEligibleNode(node) {
+	if (!node || node.realityOpts) return false;
+	if (node.type !== 'trojan' && node.type !== 'vless' && node.type !== 'vmess') return false;
+	if (node.type !== 'trojan' && !node.tls) return false;
+	return ['ws', 'grpc', 'httpupgrade', 'h2', 'http'].includes((node.network || '').toLowerCase());
+}
+
+function matchesCfipRule(node, matcher, explicitMatcher) {
+	if (!node || node.realityOpts) return false;
+	if (!explicitMatcher || matcher === '*' || matcher.toLowerCase() === 'all') {
+		return isCdnEligibleNode(node);
+	}
+	const candidates = [
+		node.name || '',
+		node.server || '',
+		node.sni || '',
+		node.wsOpts?.headers?.Host || ''
+	].filter(Boolean);
+
+	const lowerMatcher = matcher.toLowerCase();
+	if (candidates.some(c => c.toLowerCase() === lowerMatcher)) {
+		return true;
+	}
+	if (matcher.startsWith('(?') || /[|*+?()[\]^$]/.test(matcher)) {
+		return candidates.some(c => matchRegex(matcher, c));
+	}
+	return candidates.some(c => c.toLowerCase().includes(lowerMatcher));
+}
+
+function cloneNodeWithCfipTarget(sourceNode, target, cloneName) {
+	const cloned = { ...sourceNode, name: cloneName };
+	delete cloned.rawUri;
+
+	const originHost = sourceNode.sni || sourceNode.server;
+	cloned.server = target.host;
+	if (target.port) {
+		cloned.port = target.port;
+	}
+	if (Array.isArray(sourceNode.alpn)) {
+		cloned.alpn = [...sourceNode.alpn];
+	}
+	if (!cloned.sni && originHost && cloned.type !== 'ss' && cloned.type !== 'ssr') {
+		cloned.sni = originHost;
+	}
+	if (sourceNode.wsOpts) {
+		cloned.wsOpts = {
+			...sourceNode.wsOpts,
+			headers: { ...(sourceNode.wsOpts.headers || {}) }
+		};
+		if (!cloned.wsOpts.headers.Host && originHost) {
+			cloned.wsOpts.headers.Host = originHost;
+		}
+	}
+	if (sourceNode.grpcOpts) {
+		cloned.grpcOpts = { ...sourceNode.grpcOpts };
+	}
+	if (sourceNode.h2Opts) {
+		cloned.h2Opts = {
+			...sourceNode.h2Opts,
+			host: Array.isArray(sourceNode.h2Opts.host) && sourceNode.h2Opts.host.length > 0
+				? [...sourceNode.h2Opts.host]
+				: (originHost ? [originHost] : undefined)
+		};
+	}
+	if (sourceNode.realityOpts) {
+		cloned.realityOpts = { ...sourceNode.realityOpts };
+	}
+	if (sourceNode.pluginOpts) {
+		cloned.pluginOpts = { ...sourceNode.pluginOpts };
+	}
+	return cloned;
+}
+
+export function applyCfipDirectives(nodes, directives) {
+	if (!Array.isArray(nodes) || !Array.isArray(directives) || directives.length === 0) return;
+
+	const sourceNodes = [...nodes];
+	const replacedNodes = new Set();
+	const usedNames = new Set(nodes.map(n => n.name));
+	const makeSig = (n) => `${n.type}://${n.server}:${n.port}/${n.uuid || n.password || n.cipher || ''}/${n.sni || ''}/${n.wsOpts?.path || ''}`;
+	const seenSigs = new Set(nodes.map(makeSig));
+
+	for (const directive of directives) {
+		if (!directive || !directive.toLowerCase().startsWith(CFIP_PREFIX)) continue;
+		let body = directive.slice(CFIP_PREFIX.length).trim();
+		if (!body) continue;
+
+		let replaceMode = false;
+		if (/^replace\s*:/i.test(body)) {
+			replaceMode = true;
+			body = body.replace(/^replace\s*:/i, '').trim();
+		}
+
+		let explicitMatcher = false;
+		let matcher = '*';
+		let targetSpec = body;
+		const arrowIdx = body.indexOf('=>');
+		if (arrowIdx !== -1) {
+			explicitMatcher = true;
+			matcher = body.slice(0, arrowIdx).trim();
+			targetSpec = body.slice(arrowIdx + 2).trim();
+			if (!matcher) continue;
+		}
+
+		const targets = targetSpec
+			.split(/[,;\n]+/)
+			.map(parseCfipTarget)
+			.filter(Boolean);
+		if (targets.length === 0) continue;
+
+		for (const sourceNode of sourceNodes) {
+			if (!matchesCfipRule(sourceNode, matcher, explicitMatcher)) continue;
+			let addedForSource = 0;
+
+			for (const target of targets) {
+				const tag = target.label || target.host;
+				const baseName = `${sourceNode.name}-${tag}`;
+				let cloneName = baseName;
+				let dupCount = 2;
+				while (usedNames.has(cloneName)) {
+					cloneName = `${baseName} ${dupCount++}`;
+				}
+
+				const cloned = cloneNodeWithCfipTarget(sourceNode, target, cloneName);
+				const sig = makeSig(cloned);
+				if (seenSigs.has(sig)) continue;
+
+				seenSigs.add(sig);
+				usedNames.add(cloneName);
+				nodes.push(cloned);
+				addedForSource++;
+			}
+
+			if (replaceMode && addedForSource > 0) {
+				replacedNodes.add(sourceNode);
+			}
+		}
+	}
+
+	if (replacedNodes.size > 0) {
+		for (let i = nodes.length - 1; i >= 0; i--) {
+			if (replacedNodes.has(nodes[i])) {
+				nodes.splice(i, 1);
+			}
+		}
+	}
+}
+
 // ==========================================
 // 3. 远程 Clash YAML 订阅节点提取器
 // ==========================================
@@ -944,6 +1178,7 @@ export function parseClashProxies(yamlText) {
 	if (!yamlText || !yamlText.includes('proxies:')) return [];
 	const lines = yamlText.split(/\r?\n/);
 	let inProxies = false;
+	let proxyItemIndent = null;
 	const proxies = [];
 	let currentProxyLines = [];
 
@@ -952,6 +1187,7 @@ export function parseClashProxies(yamlText) {
 
 		if (/^proxies\s*:/i.test(line)) {
 			inProxies = true;
+			proxyItemIndent = null;
 			continue;
 		}
 
@@ -960,7 +1196,11 @@ export function parseClashProxies(yamlText) {
 				break;
 			}
 
-			if (/^\s*-\s+/.test(line)) {
+			const listMatch = line.match(/^(\s*)-\s+/);
+			if (listMatch && (proxyItemIndent === null || listMatch[1].length <= proxyItemIndent)) {
+				if (proxyItemIndent === null) {
+					proxyItemIndent = listMatch[1].length;
+				}
 				if (currentProxyLines.length > 0) {
 					const p = parseSingleClashProxy(currentProxyLines);
 					if (p) proxies.push(p);
@@ -993,7 +1233,20 @@ function parseSingleClashProxy(lines) {
 	let currentSubObjKey = null;
 	let currentSubSubObjKey = null;
 
-	for (const rawLine of lines) {
+	for (let i = 0; i < lines.length; i++) {
+		const rawLine = lines[i];
+		if (i > 0 && currentSubObjKey && /^\s+-\s+/.test(rawLine)) {
+			let item = rawLine.replace(/^\s+-\s+/, '').trim();
+			if ((item.startsWith('"') && item.endsWith('"')) || (item.startsWith("'") && item.endsWith("'"))) {
+				item = item.slice(1, -1);
+			}
+			if (!Array.isArray(dict[currentSubObjKey])) {
+				dict[currentSubObjKey] = [];
+			}
+			if (item) dict[currentSubObjKey].push(item);
+			continue;
+		}
+
 		const line = rawLine.replace(/^\s*-\s*/, '');
 		const indent = rawLine.search(/\S/);
 		const colonIdx = line.indexOf(':');
@@ -1030,20 +1283,60 @@ function parseSingleClashProxy(lines) {
 	return mapDictToProxy(dict);
 }
 
-function parseInlineClashProxy(line) {
-	const inner = line.slice(1, -1);
+function parseInlineDict(inner) {
 	const dict = {};
-	const regex = /([a-zA-Z0-9_-]+)\s*:\s*([^,}]+)/g;
-	let match;
-	while ((match = regex.exec(inner)) !== null) {
-		const k = match[1].trim();
-		let v = match[2].trim();
-		if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
-			v = v.slice(1, -1);
+	const parts = [];
+	let current = '';
+	let depthBrace = 0;
+	let depthBracket = 0;
+	let inSingle = false;
+	let inDouble = false;
+
+	for (let i = 0; i < inner.length; i++) {
+		const ch = inner[i];
+		if (ch === "'" && !inDouble) {
+			inSingle = !inSingle;
+			current += ch;
+		} else if (ch === '"' && !inSingle) {
+			inDouble = !inDouble;
+			current += ch;
+		} else if (!inSingle && !inDouble) {
+			if (ch === '{') depthBrace++;
+			else if (ch === '}') depthBrace--;
+			else if (ch === '[') depthBracket++;
+			else if (ch === ']') depthBracket--;
+
+			if (ch === ',' && depthBrace === 0 && depthBracket === 0) {
+				if (current.trim()) parts.push(current.trim());
+				current = '';
+				continue;
+			}
+			current += ch;
+		} else {
+			current += ch;
 		}
-		dict[k] = v;
 	}
-	return mapDictToProxy(dict);
+	if (current.trim()) parts.push(current.trim());
+
+	for (const part of parts) {
+		const colonIdx = part.indexOf(':');
+		if (colonIdx === -1) continue;
+		const k = part.slice(0, colonIdx).trim();
+		let v = part.slice(colonIdx + 1).trim();
+		if (v.startsWith('{') && v.endsWith('}')) {
+			dict[k] = parseInlineDict(v.slice(1, -1));
+		} else {
+			if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+				v = v.slice(1, -1);
+			}
+			dict[k] = v;
+		}
+	}
+	return dict;
+}
+
+function parseInlineClashProxy(line) {
+	return mapDictToProxy(parseInlineDict(line.slice(1, -1)));
 }
 
 function mapDictToProxy(dict) {
@@ -1073,6 +1366,10 @@ function mapDictToProxy(dict) {
 	}
 	if (dict['client-fingerprint']) {
 		proxy.clientFingerprint = dict['client-fingerprint'];
+	}
+	if (dict.alpn !== undefined) {
+		const alpn = parseAlpnValue(dict.alpn);
+		if (alpn.length > 0) proxy.alpn = alpn;
 	}
 	if (dict.network) {
 		proxy.network = dict.network;
@@ -1690,6 +1987,15 @@ export function formatProxyGroupYaml(g) {
 // 5. 原生 Clash / Mihomo YAML 生成器 (严格按填写的节点参数，不赋多余默认值)
 // ==========================================
 
+function appendAlpnYaml(lines, alpn) {
+	if (!Array.isArray(alpn) || alpn.length === 0) return;
+	lines.push(`    alpn:`);
+	for (const a of alpn) {
+		const formatted = /^[a-zA-Z0-9._/+:-]+$/.test(a) ? a : JSON.stringify(a);
+		lines.push(`      - ${formatted}`);
+	}
+}
+
 export function proxyToClashYaml(p) {
 	const lines = [];
 	lines.push(`  - name: ${JSON.stringify(p.name)}`);
@@ -1712,6 +2018,7 @@ export function proxyToClashYaml(p) {
 			if (p.sni) lines.push(`    servername: ${JSON.stringify(p.sni)}`);
 			if (p.clientFingerprint) lines.push(`    client-fingerprint: ${p.clientFingerprint}`);
 		}
+		appendAlpnYaml(lines, p.alpn);
 		if (p.skipCertVerify) lines.push(`    skip-cert-verify: true`);
 		if (p.network && p.network !== 'tcp') {
 			lines.push(`    network: ${p.network}`);
@@ -1742,6 +2049,7 @@ export function proxyToClashYaml(p) {
 				if (p.realityOpts.spiderX) lines.push(`      spider-x: ${JSON.stringify(p.realityOpts.spiderX)}`);
 			}
 		}
+		appendAlpnYaml(lines, p.alpn);
 		if (p.flow) lines.push(`    flow: ${p.flow}`);
 		if (p.skipCertVerify) lines.push(`    skip-cert-verify: true`);
 		if (p.network && p.network !== 'tcp') {
@@ -1764,6 +2072,7 @@ export function proxyToClashYaml(p) {
 		lines.push(`    password: ${JSON.stringify(p.password)}`);
 		if (p.sni) lines.push(`    sni: ${JSON.stringify(p.sni)}`);
 		if (p.clientFingerprint) lines.push(`    client-fingerprint: ${p.clientFingerprint}`);
+		appendAlpnYaml(lines, p.alpn);
 		if (p.skipCertVerify) lines.push(`    skip-cert-verify: true`);
 		if (p.network && p.network !== 'tcp') {
 			lines.push(`    network: ${p.network}`);
@@ -1803,6 +2112,7 @@ export function proxyToClashYaml(p) {
 	} else if (p.type === 'hysteria2') {
 		lines.push(`    password: ${JSON.stringify(p.password)}`);
 		if (p.sni) lines.push(`    sni: ${JSON.stringify(p.sni)}`);
+		appendAlpnYaml(lines, p.alpn);
 		if (p.skipCertVerify) lines.push(`    skip-cert-verify: true`);
 		if (p.ports) lines.push(`    ports: ${JSON.stringify(p.ports)}`);
 		if (p.obfs) {
@@ -1813,6 +2123,7 @@ export function proxyToClashYaml(p) {
 		lines.push(`    uuid: ${JSON.stringify(p.uuid)}`);
 		lines.push(`    password: ${JSON.stringify(p.password)}`);
 		if (p.sni) lines.push(`    sni: ${JSON.stringify(p.sni)}`);
+		appendAlpnYaml(lines, p.alpn);
 		if (p.skipCertVerify) lines.push(`    skip-cert-verify: true`);
 		if (p.congestionController) lines.push(`    congestion-controller: ${p.congestionController}`);
 		if (p.udpRelayMode) lines.push(`    udp-relay-mode: ${p.udpRelayMode}`);
@@ -3617,6 +3928,7 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 
 		<textarea class="editor-textarea" id="content" placeholder="每行填写一个自建节点链接 (vless://, vmess://, trojan://, ss://, hy2://) 或机场远程订阅链接 (支持 Base64 / Clash YAML / 明文链接)..." oninput="updateStats()">${content}</textarea>
 		<p style="margin:8px 0 0;color:var(--text-muted);font-size:13px;">Clash / Mihomo 链式中转格式：<code>dialer-proxy:// 节点A名称,节点B名称#生成的节点名称</code>。始终新增节点并保留 A；省略 <code>#名称</code> 时默认命名为 <code>A名称-B地区码</code>。无效规则会被忽略，Base64 订阅不处理此行。</p>
+		<p style="margin:4px 0 0;color:var(--text-muted);font-size:13px;">Cloudflare 优选 IP 扩展格式：<code>cfip:// 节点或域名匹配 => 优选IP1#别名1, 优选IP2:端口#别名2</code>（加 <code>replace:</code> 前缀可替换原节点，省略 <code>=&gt;</code> 默认匹配全部 CDN 节点；同时对 Clash 与 Base64/Loon 订阅生效）。</p>
 
 		<div class="action-bar">
 			<button class="save-btn" id="saveBtn" onclick="saveData()">
@@ -3716,7 +4028,10 @@ function applyOverridePreset(val) {
 function updateStats() {
 	const text = document.getElementById('content').value;
 	const lines = text.split('\\n').map(l => l.trim()).filter(l => l && !l.startsWith('#'));
-	const nodeLines = lines.filter(l => !l.toLowerCase().startsWith('dialer-proxy://'));
+	const nodeLines = lines.filter(l => {
+		const lower = l.toLowerCase();
+		return !lower.startsWith('dialer-proxy://') && !lower.startsWith('cfip://');
+	});
 	document.getElementById('nodeCount').textContent = '📦 节点/订阅: ' + nodeLines.length + ' 条';
 	document.getElementById('charCount').textContent = '🔤 字符数: ' + text.length;
 }
