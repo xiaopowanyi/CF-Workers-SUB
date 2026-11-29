@@ -1018,6 +1018,9 @@ function parseCfipTarget(rawToken) {
 	}
 
 	if (!host) return null;
+	const isValidHost = /^[0-9A-Za-z.-]+$/.test(host) && host.includes('.') && !host.includes('..');
+	const isValidIpv6 = host.includes(':') && /^[0-9A-Fa-f:]+$/.test(host);
+	if (!isValidHost && !isValidIpv6) return null;
 	if (port !== null && (Number.isNaN(port) || port < 1 || port > 65535)) return null;
 	return { host, port, label };
 }
@@ -2926,8 +2929,25 @@ export async function loadOverrideConfig(source, ghProxy = 'worker') {
 
 async function parseTextLines(text) {
 	if (!text) return [];
-	const clean = text.replace(/[\r]+/g, '\n').replace(/[	"'|]+/g, '\n');
-	return clean.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#') && !l.startsWith('//'));
+	const out = [];
+	const rawLines = text.replace(/[\r]+/g, '\n').split('\n');
+	for (const rawLine of rawLines) {
+		const trimmed = rawLine.trim();
+		if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) continue;
+		const lower = trimmed.toLowerCase();
+		if (lower.startsWith(CFIP_PREFIX) || lower.startsWith(DIALER_PROXY_PREFIX)) {
+			out.push(trimmed);
+			continue;
+		}
+		const parts = trimmed.replace(/[\t"'|]+/g, '\n').split('\n');
+		for (const part of parts) {
+			const cleanPart = part.trim();
+			if (cleanPart && !cleanPart.startsWith('#') && !cleanPart.startsWith('//')) {
+				out.push(cleanPart);
+			}
+		}
+	}
+	return out;
 }
 
 async function fetchSubscriptions(subUrls) {
