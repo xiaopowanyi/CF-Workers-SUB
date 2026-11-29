@@ -1344,6 +1344,26 @@ test('cfip:// directive expands CDN nodes for both Clash and Base64/Loon while p
     assert.ok(nodes.some(n => n.name === 'HK-CDN-CF1' && n.server === '104.17.0.1' && n.sni === 'cdn.example.com'));
     assert.ok(nodes.some(n => n.name === 'HK-CDN-CF2' && n.server === '172.67.0.1' && n.wsOpts?.headers?.Host === 'cdn.example.com'));
     assert.ok(!nodes.some(n => n.name === 'HK-CDN'));
+
+    // 4. Pipe character '|' inside cfip:// regex matcher must NOT be split by parseTextLines
+    const regexEnv = {
+        TOKEN: 'cfipregex',
+        OVERRIDE: 'none',
+        LINK: [
+            'trojan://p1@oraclesg.528529.xyz:443?alpn=http%2F1.1&type=ws&path=%2Fws-sg#Oracle-SG-Trojan',
+            'trojan://p2@oraclede.528529.xyz:443?alpn=http%2F1.1&type=ws&path=%2Fws-de#Oracle-DE-Trojan',
+            'trojan://p3@hk.528529.xyz:443?alpn=http%2F1.1&type=ws&path=%2Fws-hk#HuaWei-HK-Trojan',
+            'cfip:// oracle(sg|de|kr)\\.528529\\.xyz => my-cf-01.cf.cname.vvhan.com#优选1'
+        ].join('\n')
+    };
+    const resRegexClash = await worker.fetch(new Request('https://mysub.workers.dev/cfipregex?clash'), regexEnv);
+    assert.equal(resRegexClash.status, 200);
+    const regexYaml = await resRegexClash.text();
+    assert.ok(regexYaml.includes('Oracle-SG-Trojan-优选1'));
+    assert.ok(regexYaml.includes('Oracle-DE-Trojan-优选1'));
+    assert.ok(regexYaml.includes('server: "my-cf-01.cf.cname.vvhan.com"'));
+    assert.ok(!regexYaml.includes('HuaWei-HK-Trojan-优选1'));
+    assert.ok(!regexYaml.includes('oracle(sg'));
 });
 
 
