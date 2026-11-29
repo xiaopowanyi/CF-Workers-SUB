@@ -1140,12 +1140,15 @@ export function applyCfipDirectives(nodes, directives) {
 			let addedForSource = 0;
 
 			for (const target of targets) {
+				const keepOriginalName = replaceMode && targets.length === 1 && !target.label && !replacedNodes.has(sourceNode);
 				const tag = target.label || target.host;
-				const baseName = `${sourceNode.name}-${tag}`;
+				const baseName = keepOriginalName ? sourceNode.name : `${sourceNode.name}-${tag}`;
 				let cloneName = baseName;
-				let dupCount = 2;
-				while (usedNames.has(cloneName)) {
-					cloneName = `${baseName} ${dupCount++}`;
+				if (!keepOriginalName) {
+					let dupCount = 2;
+					while (usedNames.has(cloneName)) {
+						cloneName = `${baseName} ${dupCount++}`;
+					}
 				}
 
 				const cloned = cloneNodeWithCfipTarget(sourceNode, target, cloneName);
@@ -1154,6 +1157,14 @@ export function applyCfipDirectives(nodes, directives) {
 
 				seenSigs.add(sig);
 				usedNames.add(cloneName);
+				if (keepOriginalName) {
+					const idx = nodes.indexOf(sourceNode);
+					if (idx !== -1) {
+						nodes[idx] = cloned;
+						addedForSource++;
+						continue;
+					}
+				}
 				nodes.push(cloned);
 				addedForSource++;
 			}

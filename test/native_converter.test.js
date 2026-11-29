@@ -1364,6 +1364,20 @@ test('cfip:// directive expands CDN nodes for both Clash and Base64/Loon while p
     assert.ok(regexYaml.includes('server: "my-cf-01.cf.cname.vvhan.com"'));
     assert.ok(!regexYaml.includes('HuaWei-HK-Trojan-优选1'));
     assert.ok(!regexYaml.includes('oracle(sg'));
+
+    // 5. replace: mode with single target and no #alias keeps exact original node name in-place
+    const replaceKeepNameNodes = [
+        parseNode('trojan://p1@oraclesg.528529.xyz:443?alpn=http%2F1.1&type=ws&path=%2Fws-sg#Oracle-SG-Trojan'),
+        parseNode('trojan://p2@hk.528529.xyz:443?alpn=http%2F1.1&type=ws&path=%2Fws-hk#HuaWei-HK-Trojan')
+    ];
+    applyCfipDirectives(replaceKeepNameNodes, ['cfip:// replace: oracle(sg|de|kr)\\.528529\\.xyz => my-cf-01.cf.cname.vvhan.com']);
+    assert.equal(replaceKeepNameNodes.length, 2);
+    assert.equal(replaceKeepNameNodes[0].name, 'Oracle-SG-Trojan');
+    assert.equal(replaceKeepNameNodes[0].server, 'my-cf-01.cf.cname.vvhan.com');
+    assert.equal(replaceKeepNameNodes[0].sni, 'oraclesg.528529.xyz');
+    assert.equal(replaceKeepNameNodes[0].wsOpts?.headers?.Host, 'oraclesg.528529.xyz');
+    assert.equal(replaceKeepNameNodes[1].name, 'HuaWei-HK-Trojan');
+    assert.equal(replaceKeepNameNodes[1].server, 'hk.528529.xyz');
 });
 
 
