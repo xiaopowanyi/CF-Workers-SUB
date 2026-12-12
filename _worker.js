@@ -7,7 +7,6 @@
  */
 
 // 默认配置常量
-const DEFAULT_TOKEN = 'auto';
 const DEFAULT_FILENAME = 'CF-Workers-SUB';
 const DEFAULT_SUB_UPDATE_TIME = 6;
 const DEFAULT_TOTAL = 99; // TB
@@ -49,7 +48,7 @@ export default {
 		const url = new URL(request.url);
 		const token = url.searchParams.get('token');
 
-		const mytoken = env.TOKEN || DEFAULT_TOKEN;
+		const mytoken = env.TOKEN || '';
 		const BotToken = env.TGTOKEN || '';
 		const ChatID = env.TGID || '';
 		const TG = env.TG || 0;
@@ -61,9 +60,9 @@ export default {
 		const currentDate = new Date();
 		currentDate.setHours(0, 0, 0, 0);
 		const timeTemp = Math.ceil(currentDate.getTime() / 1000);
-		const fakeToken = await MD5MD5(`${mytoken}${timeTemp}`);
+		const fakeToken = mytoken ? await MD5MD5(`${mytoken}${timeTemp}`) : '';
 		let guestToken = env.GUESTTOKEN || env.GUEST || '';
-		if (!guestToken) guestToken = await MD5MD5(mytoken);
+		if (!guestToken && mytoken) guestToken = await MD5MD5(mytoken);
 		const 访客订阅 = guestToken;
 
 		// 路径解析与鉴权检查
@@ -77,11 +76,14 @@ export default {
 			}
 		}
 
-		const isAuthorized = [mytoken, fakeToken, 访客订阅].includes(token) ||
-			[mytoken, fakeToken, 访客订阅].includes(reqToken) ||
-			url.pathname === ("/" + mytoken) ||
-			url.pathname.includes("/" + mytoken + "?") ||
-			(url.pathname === "/sub" && [mytoken, fakeToken, 访客订阅].includes(token));
+		const adminTokens = [mytoken, fakeToken].filter(Boolean);
+		const guestTokens = [访客订阅].filter(Boolean);
+		const isAdminAuthorized = adminTokens.includes(token) ||
+			adminTokens.includes(reqToken) ||
+			(Boolean(mytoken) && (url.pathname === ("/" + mytoken) || url.pathname.includes("/" + mytoken + "?")));
+		const isAuthorized = isAdminAuthorized ||
+			guestTokens.includes(token) ||
+			guestTokens.includes(reqToken);
 
 		if (!isAuthorized) {
 			if (TG == 1 && url.pathname !== "/" && url.pathname !== "/favicon.ico") {
@@ -142,7 +144,11 @@ export default {
 		// KV 管理页面与数据加载
 		if (env.KV) {
 			await 迁移地址列表(env, 'LINK.txt');
-			if ((request.method === "POST" || userAgent.includes('mozilla')) && !url.search && url.pathname !== '/sub') {
+			if (request.method === "POST") {
+				if (!isAdminAuthorized) return new Response("Forbidden", { status: 403 });
+				return await renderKVPage(request, env, 'LINK.txt', 访客订阅, currentSubConfig, currentGhProxy, currentOverride, mytoken, FileName);
+			}
+			if (isAdminAuthorized && userAgent.includes('mozilla') && !url.search && url.pathname !== '/sub') {
 				await sendMessage(`#编辑订阅 ${FileName}`, request.headers.get('CF-Connecting-IP'), `UA: ${userAgentHeader}\n域名: ${url.hostname}\n入口: ${url.pathname + url.search}`, BotToken, ChatID);
 				return await renderKVPage(request, env, 'LINK.txt', 访客订阅, currentSubConfig, currentGhProxy, currentOverride, mytoken, FileName);
 			} else {
@@ -3230,7 +3236,7 @@ async function 迁移地址列表(env, txt = 'LINK.txt') {
 
 async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubConfig, currentGhProxy = 'worker', currentOverride = '', currentToken = '', subName = '') {
 	const url = new URL(request.url);
-	const mytoken = currentToken || env.TOKEN || DEFAULT_TOKEN;
+	const mytoken = currentToken || env.TOKEN || '';
 	const FileName = subName || env.SUBNAME || DEFAULT_FILENAME;
 
 	if (request.method === "POST") {
@@ -3294,6 +3300,9 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 			--border: #e2e8f0;
 			--border-hover: #cbd5e1;
 			--input-bg: #f8fafc;
+			--status-warning: #b45309;
+			--status-success: #047857;
+			--status-error: #dc2626;
 			--shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
 			--shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.07), 0 2px 4px -2px rgba(0, 0, 0, 0.05);
 			--shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.08), 0 4px 6px -4px rgba(0, 0, 0, 0.04);
@@ -3317,6 +3326,9 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 				--border: #1f2937;
 				--border-hover: #374151;
 				--input-bg: #0f172a;
+				--status-warning: #fbbf24;
+				--status-success: #34d399;
+				--status-error: #f87171;
 				--shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.4);
 				--shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.4);
 				--shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.5);
@@ -3326,8 +3338,8 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 		* { box-sizing: border-box; }
 		body {
 			margin: 0;
-			padding: 24px 16px;
-			background-color: var(--bg);
+			padding: clamp(16px, 3vw, 32px) 16px;
+			background: radial-gradient(circle at 12% 0%, rgba(59, 130, 246, 0.08), transparent 28rem), var(--bg);
 			color: var(--text-main);
 			font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
 			line-height: 1.5;
@@ -3335,7 +3347,7 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 		}
 
 		.app-container {
-			max-width: 920px;
+			max-width: 1080px;
 			margin: 0 auto;
 		}
 
@@ -3469,6 +3481,24 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 			color: var(--primary);
 			box-shadow: var(--shadow-sm);
 		}
+		.tab-btn:focus-visible, .btn:focus-visible, .save-btn:focus-visible, .modal-close:focus-visible {
+			outline: 3px solid var(--primary);
+			outline-offset: 2px;
+		}
+
+		.config-grid {
+			display: grid;
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+			align-items: stretch;
+			gap: 18px;
+			margin-bottom: 20px;
+		}
+		.config-grid > .card {
+			margin-bottom: 0;
+		}
+		.config-card-wide {
+			grid-column: 1 / -1;
+		}
 
 		/* Link Row */
 		.link-row {
@@ -3500,9 +3530,11 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 			display: flex;
 			align-items: center;
 			gap: 8px;
+			min-width: 0;
 		}
 		.link-text {
 			flex: 1;
+			min-width: 0;
 			background: var(--card-bg);
 			border: 1px solid var(--border);
 			border-radius: var(--radius-sm);
@@ -3564,6 +3596,7 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 			font-size: 12px;
 			color: var(--text-muted);
 			margin-top: 4px;
+			line-height: 1.65;
 		}
 		.input-text, .input-select {
 			width: 100%;
@@ -3651,6 +3684,14 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 			box-shadow: 0 2px 8px rgba(16, 185, 129, 0.3);
 			transition: all 0.15s;
 		}
+		.save-status {
+			min-height: 1.4em;
+			font-size: 12px;
+			color: var(--text-muted);
+		}
+		.save-status.is-dirty { color: var(--status-warning); }
+		.save-status.is-success { color: var(--status-success); }
+		.save-status.is-error { color: var(--status-error); }
 		.save-btn:hover {
 			opacity: 0.95;
 			transform: translateY(-1px);
@@ -3749,6 +3790,84 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 			opacity: 1;
 			transform: translateY(0);
 		}
+
+		@media (max-width: 760px) {
+			body {
+				padding: 16px 12px calc(16px + env(safe-area-inset-bottom, 0px));
+			}
+			.header-card, .card {
+				padding: 18px;
+				border-radius: 14px;
+			}
+			.header-card { gap: 16px; }
+			.config-grid {
+				grid-template-columns: minmax(0, 1fr);
+				gap: 14px;
+				margin-bottom: 14px;
+			}
+			.config-card-wide { grid-column: auto; }
+			.card-header {
+				align-items: flex-start;
+				gap: 10px;
+			}
+			.link-input-group {
+				align-items: stretch;
+				flex-direction: column;
+			}
+			.link-text {
+				width: 100%;
+				white-space: normal;
+				overflow-wrap: anywhere;
+				line-height: 1.55;
+			}
+			.btn-group { width: 100%; flex-wrap: wrap; }
+			.btn-group .btn { flex: 1 1 116px; justify-content: center; min-height: 40px; }
+			.tab-nav { display: grid; grid-template-columns: 1fr; }
+			.tab-btn { min-height: 42px; text-align: left; }
+			.input-text, .input-select { min-height: 44px; font-size: 16px; }
+			.editor-textarea { min-height: 250px; font-size: 13px; }
+			.action-bar {
+				position: sticky;
+				bottom: 0;
+				z-index: 10;
+				margin: 16px -18px -18px;
+				padding: 12px 18px calc(12px + env(safe-area-inset-bottom, 0px));
+				border-top: 1px solid var(--border);
+				border-radius: 0 0 14px 14px;
+				background: var(--card-bg);
+			}
+			.save-btn { min-height: 44px; padding: 10px 18px; }
+			.toast {
+				left: 12px;
+				right: 12px;
+				bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+				justify-content: center;
+			}
+		}
+
+		@media (max-width: 420px) {
+			body { padding-left: 10px; padding-right: 10px; }
+			.header-title-row { align-items: flex-start; }
+			.title-group { align-items: flex-start; }
+			.logo-icon { flex: 0 0 40px; width: 40px; height: 40px; }
+			.header-badges { gap: 6px; }
+			.badge { padding: 4px 8px; font-size: 11px; }
+			.card-header { flex-direction: column; }
+			.card-header > .btn-group { width: 100%; }
+			.card-header > .btn-group .btn { flex: 1 1 100px; }
+			.editor-stats { flex-wrap: wrap; gap: 6px 12px; }
+			.action-bar { align-items: stretch; flex-direction: column; }
+			.save-btn { width: 100%; justify-content: center; }
+		}
+
+		@media (prefers-reduced-motion: reduce) {
+			*, *::before, *::after {
+				animation-duration: 0.01ms !important;
+				animation-iteration-count: 1 !important;
+				transition-duration: 0.01ms !important;
+				scroll-behavior: auto !important;
+			}
+		}
 	</style>
 </head>
 <body>
@@ -3778,13 +3897,13 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 		</div>
 
 		<!-- Tab Navigation -->
-		<div class="tab-nav">
-			<button class="tab-btn active" onclick="switchTab('admin', event)">🔑 管理员全权订阅</button>
-			<button class="tab-btn" onclick="switchTab('guest', event)">🛡️ 访客安全订阅 (防篡改/分享用)</button>
+		<div class="tab-nav" role="tablist" aria-label="订阅权限">
+			<button id="tab-admin-button" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-admin" tabindex="0" onclick="switchTab('admin', event)">🔑 管理员订阅</button>
+			<button id="tab-guest-button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-guest" tabindex="-1" onclick="switchTab('guest', event)">🛡️ 访客订阅</button>
 		</div>
 
 		<!-- Admin Subscriptions Panel -->
-		<div id="tab-admin" class="tab-panel">
+		<div id="tab-admin" class="tab-panel" role="tabpanel" aria-labelledby="tab-admin-button">
 			<!-- Link 1: Auto Adaptive -->
 			<div class="link-row">
 				<div class="link-info">
@@ -3830,7 +3949,7 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 		</div>
 
 		<!-- Guest Subscriptions Panel -->
-		<div id="tab-guest" class="tab-panel" style="display:none;">
+		<div id="tab-guest" class="tab-panel" role="tabpanel" aria-labelledby="tab-guest-button" hidden>
 			<div class="link-row">
 				<div class="link-info">
 					<span class="link-name">🌐 访客自适应订阅 <small style="color:var(--text-muted);font-weight:normal;">(只读节点，不可查看或编辑管理后台)</small></span>
@@ -3873,6 +3992,7 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 		</div>
 	</section>
 
+	<div class="config-grid">
 	<!-- SUBCONFIG Section -->
 	<section class="card">
 		<div class="card-header">
@@ -3920,7 +4040,7 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 	</section>
 
 	<!-- OVERRIDE Section -->
-	<section class="card">
+	<section class="card config-card-wide">
 		<div class="card-header">
 			<h2 class="card-title">🧩 Clash YAML 覆写配置 (OVERRIDE)</h2>
 			<span class="badge badge-primary">● Clash Party 语义深度合并</span>
@@ -3939,6 +4059,7 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 			</select>
 		</div>
 	</section>
+	</div>
 
 	<!-- Content Management Card -->
 	<section class="card">
@@ -3965,7 +4086,7 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 			<button class="save-btn" id="saveBtn" onclick="saveData()">
 				<span id="saveBtnText">💾 保存所有配置</span>
 			</button>
-			<span id="saveStatus" style="font-size:13px;"></span>
+			<span id="saveStatus" class="save-status" aria-live="polite"></span>
 		</div>
 	</section>
 </div>
@@ -3990,11 +4111,33 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 let qrcodeInstance = null;
 
 function switchTab(tab, event) {
-	document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-	if (event && event.currentTarget) event.currentTarget.classList.add('active');
-	document.getElementById('tab-admin').style.display = tab === 'admin' ? 'block' : 'none';
-	document.getElementById('tab-guest').style.display = tab === 'guest' ? 'block' : 'none';
+	const activePanelId = 'tab-' + tab;
+	document.querySelectorAll('.tab-btn').forEach(button => {
+		const active = button.getAttribute('aria-controls') === activePanelId;
+		button.classList.toggle('active', active);
+		button.setAttribute('aria-selected', String(active));
+		button.setAttribute('tabindex', active ? '0' : '-1');
+	});
+	document.querySelectorAll('.tab-panel').forEach(panel => {
+		panel.hidden = panel.id !== activePanelId;
+	});
 }
+
+document.querySelector('.tab-nav').addEventListener('keydown', event => {
+	const tabs = Array.from(document.querySelectorAll('.tab-btn'));
+	const currentIndex = tabs.indexOf(event.target.closest('.tab-btn'));
+	if (currentIndex < 0) return;
+	let nextIndex = currentIndex;
+	if (event.key === 'ArrowRight' || event.key === 'ArrowDown') nextIndex = (currentIndex + 1) % tabs.length;
+	else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') nextIndex = (currentIndex + tabs.length - 1) % tabs.length;
+	else if (event.key === 'Home') nextIndex = 0;
+	else if (event.key === 'End') nextIndex = tabs.length - 1;
+	else return;
+	event.preventDefault();
+	const nextTab = tabs[nextIndex];
+	switchTab(nextTab.getAttribute('aria-controls').replace('tab-', ''));
+	nextTab.focus();
+});
 
 function showToast(msg, duration = 2000) {
 	const t = document.getElementById('toast');
@@ -4047,12 +4190,14 @@ function closeQr(e) {
 function applyPreset(val) {
 	if (val) {
 		document.getElementById('subConfigInput').value = val;
+		markDirty();
 		showToast('已加载预设规则配置');
 	}
 }
 
 function applyOverridePreset(val) {
 	document.getElementById('overrideInput').value = val === 'none' ? '' : val;
+	markDirty();
 	showToast(val && val !== 'none' ? '已加载预设覆写配置' : '已选择禁用覆写');
 }
 
@@ -4072,7 +4217,11 @@ function formatDeduplicate() {
 	const lines = ta.value.split('\\n').map(l => l.trim()).filter(Boolean);
 	const unique = Array.from(new Set(lines));
 	const removed = lines.length - unique.length;
-	ta.value = unique.join('\\n');
+	const formatted = unique.join('\\n');
+	if (formatted !== ta.value) {
+		ta.value = formatted;
+		markDirty();
+	}
 	updateStats();
 	showToast(removed > 0 ? '✨ 已去除 ' + removed + ' 个重复项' : '✨ 无重复项');
 }
@@ -4080,6 +4229,7 @@ function formatDeduplicate() {
 function clearEditor() {
 	if (confirm('确定要清空编辑框中的全部内容吗？')) {
 		document.getElementById('content').value = '';
+		markDirty();
 		updateStats();
 		showToast('已清空');
 	}
@@ -4129,6 +4279,19 @@ function onGhProxySelectChange(val) {
 	onGhProxySelectChange(select.value);
 })();
 
+let editRevision = 0;
+function markDirty() {
+	editRevision++;
+	const statusElem = document.getElementById('saveStatus');
+	statusElem.textContent = '● 有未保存的更改';
+	statusElem.className = 'save-status is-dirty';
+}
+
+['content', 'subConfigInput', 'ghProxyInput', 'overrideInput'].forEach(id => {
+	document.getElementById(id).addEventListener('input', markDirty);
+});
+document.getElementById('ghProxySelect').addEventListener('change', markDirty);
+
 function saveData() {
 	const btn = document.getElementById('saveBtn');
 	const btnText = document.getElementById('saveBtnText');
@@ -4137,10 +4300,12 @@ function saveData() {
 	const subConfigVal = document.getElementById('subConfigInput').value.trim();
 	const ghProxyVal = document.getElementById('ghProxyInput').value.trim() || 'worker';
 	const overrideVal = document.getElementById('overrideInput').value.trim();
+	const submittedRevision = editRevision;
 
 	btn.disabled = true;
 	btnText.textContent = '⏳ 保存中...';
 	statusElem.textContent = '';
+	statusElem.className = 'save-status';
 
 	const payload = {
 		link: linkVal,
@@ -4156,15 +4321,20 @@ function saveData() {
 	}).then(res => {
 		if (res.ok) {
 			showToast('🎉 保存成功！订阅已即时生效');
-			statusElem.textContent = '✅ 保存成功 (' + new Date().toLocaleTimeString() + ')';
-			statusElem.style.color = '#10b981';
+			if (editRevision === submittedRevision) {
+				statusElem.textContent = '✓ 已保存 (' + new Date().toLocaleTimeString() + ')';
+				statusElem.className = 'save-status is-success';
+			} else {
+				statusElem.textContent = '● 保存完成，但仍有未保存的更改';
+				statusElem.className = 'save-status is-dirty';
+			}
 		} else {
 			throw new Error('HTTP ' + res.status);
 		}
 	}).catch(err => {
 		showToast('❌ 保存失败: ' + err.message);
 		statusElem.textContent = '❌ 保存失败: ' + err.message;
-		statusElem.style.color = '#ef4444';
+		statusElem.className = 'save-status is-error';
 	}).finally(() => {
 		btn.disabled = false;
 		btnText.textContent = '💾 保存所有配置';

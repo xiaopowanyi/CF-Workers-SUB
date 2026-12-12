@@ -31,7 +31,7 @@
    - 协议支持：VLESS（含 Reality / XTLS / WS / gRPC）、VMess、Trojan、Shadowsocks (SS)、ShadowsocksR (SSR)、Hysteria 2 (Hy2)、TUIC 等。
    - 订阅聚合：支持聚合明文节点、Base64 订阅，以及**直接从远程 Clash YAML 订阅中提取 proxies 节点**。
 6. **便捷的 Web 可视化管理面板：**
-   - 绑定 KV 后，访问 `/auto`（或自定义 TOKEN）即可进入管理面板，在线编辑保存节点列表、SUBCONFIG 规则集、GHPROXY 镜像中继与 OVERRIDE 覆写配置，并自动生成快捷二维码。
+   - 绑定 KV 并设置随机的 `TOKEN` 后，访问 `/{TOKEN}` 即可进入管理面板，在线编辑保存节点列表、SUBCONFIG 规则集、GHPROXY 镜像中继与 OVERRIDE 覆写配置，并自动生成快捷二维码。
 
 ---
 
@@ -56,7 +56,7 @@
 
 | 变量名 | 示例 | 必填 | 备注 | 
 |---|---|---|---|
-| `TOKEN` | `auto` | ✅ | 快速订阅与后台管理的访问凭证，例如 `/auto` | 
+| `TOKEN` | `请设置随机长令牌` | ✅ | 主订阅与后台管理访问凭证；请勿使用公开或容易猜到的值。未设置时，主订阅与管理入口会关闭。 |
 | `GUEST` / `GUESTTOKEN` | `visitor123` | ❌ | 访客订阅凭证，只允许获取订阅，无法查看与编辑后台配置 | 
 | `SUBCONFIG` | `https://raw.githubusercontent.com/xiaopowanyi/Base/refs/heads/main/my.ini` | ❌ | Clash 规则集配置文件链接（也可直接在 Web 后台在线填写保存） |
 | `OVERRIDE` | `https://raw.githubusercontent.com/xiaopowanyi/Base/refs/heads/main/override.yaml` | ❌ | Clash YAML 覆写文件链接或 YAML 文本（遵循 Clash Party 规范，也可在 Web 后台保存或设为 `none` 禁用） |
