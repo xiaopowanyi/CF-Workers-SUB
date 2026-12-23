@@ -14,6 +14,47 @@ const DEFAULT_TIMESTAMP = 4102329600000; // 2099-12-31
 const DIALER_PROXY_PREFIX = 'dialer-proxy://';
 const CFIP_PREFIX = 'cfip://';
 
+// 本项目的 MASQUE 输入链接使用与 Mihomo 对应的参数名；点号表示嵌套字段。
+const MASQUE_FIELDS = [
+	['private-key', 'privateKey', 'string'],
+	['public-key', 'publicKey', 'string'],
+	['ip', 'ip', 'string'],
+	['ipv6', 'ipv6', 'string'],
+	['uri', 'uri', 'string'],
+	['sni', 'sni', 'string'],
+	['network', 'network', 'string'],
+	['mtu', 'mtu', 'integer'],
+	['udp', 'udp', 'boolean'],
+	['handshake-timeout', 'handshakeTimeout', 'integer'],
+	['skip-cert-verify', 'skipCertVerify', 'boolean'],
+	['name-cert-verify', 'nameCertVerify', 'string'],
+	['congestion-controller', 'congestionController', 'string'],
+	['cwnd', 'cwnd', 'integer'],
+	['bbr-profile', 'bbrProfile', 'string'],
+	['remote-dns-resolve', 'remoteDnsResolve', 'boolean'],
+	['dns', 'dns', 'list'],
+	['ip-stack.mode', 'ipStackMode', 'string'],
+	['ip-stack.congestion-controller', 'ipStackCongestionController', 'string'],
+	['dialer-proxy', 'dialerProxy', 'string'],
+	['ip-version', 'ipVersion', 'string'],
+	['interface-name', 'interfaceName', 'string'],
+	['routing-mark', 'routingMark', 'integer'],
+	['tfo', 'tfo', 'boolean'],
+	['mptcp', 'mptcp', 'boolean'],
+	['smux.enabled', 'smuxEnabled', 'boolean'],
+	['smux.protocol', 'smuxProtocol', 'string'],
+	['smux.max-connections', 'smuxMaxConnections', 'integer'],
+	['smux.min-streams', 'smuxMinStreams', 'integer'],
+	['smux.max-streams', 'smuxMaxStreams', 'integer'],
+	['smux.statistic', 'smuxStatistic', 'boolean'],
+	['smux.only-tcp', 'smuxOnlyTcp', 'boolean'],
+	['smux.padding', 'smuxPadding', 'boolean'],
+	['smux.brutal-opts.enabled', 'smuxBrutalEnabled', 'boolean'],
+	['smux.brutal-opts.up', 'smuxBrutalUp', 'bandwidth'],
+	['smux.brutal-opts.down', 'smuxBrutalDown', 'bandwidth']
+];
+const MAX_MASQUE_IMPORT_BYTES = 1024 * 1024;
+
 // 默认自建节点与订阅链接常量
 const DEFAULT_MAIN_DATA = `
 https://cfxr.eu.org/getSub
@@ -95,6 +136,11 @@ export default {
 				status: 200,
 				headers: { 'Content-Type': 'text/html; charset=UTF-8' }
 			});
+		}
+
+		if (url.searchParams.get('import') === 'masque') {
+			if (!isAdminAuthorized) return new Response('Forbidden', { status: 403 });
+			return handleMasqueImportRequest(request);
 		}
 
 		// 处理规则集中继请求 (/rule 或 /*/rule)
@@ -219,12 +265,6 @@ export default {
 			if (node) parsedDirectNodes.push(node);
 		}
 
-		// 聚合所有节点并去重规范化
-		const allNodes = processNodes([...parsedDirectNodes, ...clashParsedProxies]);
-
-		// 应用 Cloudflare 优选 IP 扩展指令（同时作用于 Clash / Mihomo 与 Base64 / Loon 订阅）
-		applyCfipDirectives(allNodes, cfipDirectives);
-
 		// 判断请求格式：只支持 clash 与 base64
 		let outputFormat = 'base64';
 		if (url.searchParams.has('clash') || url.searchParams.has('meta') || url.searchParams.has('mihomo')) {
@@ -234,6 +274,13 @@ export default {
 		} else if (userAgent.includes('clash') || userAgent.includes('meta') || userAgent.includes('mihomo') || userAgent.includes('stash')) {
 			outputFormat = 'clash';
 		}
+
+		// MASQUE 仅用于 Clash / Mihomo；先过滤再去重，避免改变其他订阅的节点名称。
+		const mergedNodes = [...parsedDirectNodes, ...clashParsedProxies];
+		const allNodes = processNodes(outputFormat === 'clash' ? mergedNodes : mergedNodes.filter(node => node.type !== 'masque'));
+
+		// 应用 Cloudflare 优选 IP 扩展指令（同时作用于 Clash / Mihomo 与 Base64 / Loon 订阅）
+		applyCfipDirectives(allNodes, cfipDirectives);
 
 		// dialer-proxy 指令只作用于 Clash / Mihomo 配置；Base64 订阅保持原有行为。
 		if (outputFormat === 'clash') {
@@ -761,6 +808,177 @@ export function parseTuic(rawUri) {
 	return proxy;
 }
 
+function getMasqueOption(options, field) {
+	if (Object.hasOwn(options, field)) return options[field];
+	let value = options;
+	for (const key of field.split('.')) {
+		if (typeof value === 'string' && value.startsWith('{') && value.endsWith('}')) {
+			value = parseInlineDict(value.slice(1, -1));
+		}
+		if (!isObject(value) || !Object.hasOwn(value, key)) return undefined;
+		value = value[key];
+	}
+	return value;
+}
+
+function readMasqueOptions(proxy, options, envScv = false) {
+	for (const [field, property, kind] of MASQUE_FIELDS) {
+		let value = getMasqueOption(options, field);
+		if (value === undefined || value === null) continue;
+
+		if (kind === 'boolean') {
+			const text = String(value).toLowerCase();
+			if (!['true', 'false', '1', '0'].includes(text)) return null;
+			value = text === 'true' || text === '1';
+		} else if (kind === 'integer') {
+			if (!/^[0-9]+$/.test(String(value))) return null;
+			value = Number(value);
+			if (!Number.isSafeInteger(value) || (field === 'mtu' && value === 0)) return null;
+		} else if (kind === 'list') {
+			if (!Array.isArray(value)) {
+				if (typeof value !== 'string') return null;
+				value = value.trim();
+				if (value.startsWith('[') && value.endsWith(']')) value = value.slice(1, -1);
+				value = value.split(',');
+			}
+			if (value.some(item => typeof item !== 'string')) return null;
+			value = value.map(item => item.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
+		} else {
+			if (kind === 'bandwidth' && typeof value === 'number' && Number.isFinite(value)) value = String(value);
+			if (typeof value !== 'string') return null;
+			if (!value.trim()) continue;
+			// URLSearchParams 会把未转义的 + 当作空格；Base64 密钥中的空格还原为 +。
+			value = field === 'private-key' || field === 'public-key' ? value.replaceAll(' ', '+') : value.trim();
+		}
+		proxy[property] = value;
+	}
+
+	if (!proxy.privateKey || !proxy.publicKey) return null;
+	if (!Number.isInteger(proxy.port) || proxy.port < 1 || proxy.port > 65535) return null;
+	if (proxy.network && !['quic', 'h2', 'h3-l4proxy'].includes(proxy.network)) return null;
+	if (proxy.network !== 'h3-l4proxy' && !proxy.ip && !proxy.ipv6) return null;
+	if (envScv) proxy.skipCertVerify = true;
+	return proxy;
+}
+
+function masqueOptionsToClash(proxy) {
+	const options = {};
+	for (const [field, property] of MASQUE_FIELDS) {
+		if (proxy[property] === undefined) continue;
+		const path = field.split('.');
+		const leaf = path.pop();
+		let target = options;
+		for (const key of path) {
+			if (!target[key]) target[key] = {};
+			target = target[key];
+		}
+		target[leaf] = proxy[property];
+	}
+	return options;
+}
+
+export function parseMasque(rawUri, envScv = false) {
+	try {
+		const url = new URL(rawUri);
+		if (url.protocol !== 'masque:' || !url.hostname || url.username || url.password) return null;
+		if (url.pathname && url.pathname !== '/') return null;
+		const server = url.hostname.startsWith('[') ? url.hostname.slice(1, -1) : url.hostname;
+		const options = Object.fromEntries(url.searchParams);
+		const dns = url.searchParams.getAll('dns');
+		if (dns.length > 1) options.dns = dns;
+		const proxy = {
+			name: safeDecodeURIComponent(url.hash.slice(1)).trim() || server + ':' + url.port,
+			type: 'masque',
+			server,
+			port: Number(url.port),
+			rawUri
+		};
+		return readMasqueOptions(proxy, options, envScv);
+	} catch {
+		return null;
+	}
+}
+
+function normalizeMasqueKey(value) {
+	if (typeof value !== 'string') return value;
+	return value.replace(/-----BEGIN [^-]+-----|-----END [^-]+-----|\s+/g, '');
+}
+
+function parseUsqueConfig(config, name) {
+	if (!isObject(config)) return [];
+	const options = {
+		...config,
+		'private-key': normalizeMasqueKey(config.private_key),
+		'public-key': normalizeMasqueKey(config.endpoint_pub_key),
+		ip: config.ipv4,
+		ipv6: config.ipv6,
+		udp: config.udp ?? true
+	};
+	const nodes = [];
+	for (const [field, network, label] of [
+		['endpoint_v4', 'quic', 'QUIC IPv4'],
+		['endpoint_v6', 'quic', 'QUIC IPv6'],
+		['endpoint_h2_v4', 'h2', 'H2 IPv4'],
+		['endpoint_h2_v6', 'h2', 'H2 IPv6']
+	]) {
+		if (typeof config[field] !== 'string' || !config[field].trim()) continue;
+		const proxy = readMasqueOptions({
+			name: (typeof config.name === 'string' ? config.name : name) + ' ' + label,
+			type: 'masque',
+			server: config[field].trim().replace(/^\[|\]$/g, ''),
+			port: config.port ?? 443
+		}, { ...options, network });
+		if (!proxy) continue;
+		const parsed = parseMasque(nodeToUri(proxy));
+		if (parsed) nodes.push(parsed);
+	}
+	return nodes;
+}
+
+export function importMasqueConfig(content, filename = 'MASQUE') {
+	if (typeof content !== 'string' || !content.trim()) throw new Error('请选择包含 MASQUE 配置的 JSON 或 YAML 文件');
+	if (new TextEncoder().encode(content).byteLength > MAX_MASQUE_IMPORT_BYTES) throw new Error('文件不能超过 1 MiB');
+	const text = content.replace(/^\uFEFF/, '').trim();
+	const name = typeof filename === 'string' ? filename.replace(/\.(?:json|ya?ml)$/i, '').trim() || 'MASQUE' : 'MASQUE';
+	let nodes;
+	if (text.startsWith('{') || text.startsWith('[')) {
+		let data;
+		try { data = JSON.parse(text); } catch { throw new Error('JSON 格式无效，请选择完整的 usque 配置文件'); }
+		if (isObject(data) && Array.isArray(data.proxies)) {
+			nodes = data.proxies.filter(item => isObject(item) && item.type === 'masque').map(mapDictToProxy).filter(Boolean);
+		} else {
+			const configs = Array.isArray(data) ? data : [data];
+			nodes = configs.flatMap((config, index) => parseUsqueConfig(config, name + (configs.length > 1 ? ' ' + (index + 1) : '')));
+		}
+	} else {
+		nodes = parseClashProxies(text).filter(node => node.type === 'masque');
+	}
+	const links = processNodes(nodes).map(nodeToUri);
+	if (links.length === 0) throw new Error('未找到有效 MASQUE 节点，请检查密钥、端点和 ip/ipv6 地址');
+	return links;
+}
+
+async function handleMasqueImportRequest(request) {
+	const headers = { 'Cache-Control': 'no-store' };
+	if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405, headers: { ...headers, Allow: 'POST' } });
+	let payload;
+	try {
+		const body = await request.text();
+		if (new TextEncoder().encode(body).byteLength > MAX_MASQUE_IMPORT_BYTES * 2) {
+			return Response.json({ error: '文件不能超过 1 MiB' }, { status: 413, headers });
+		}
+		payload = JSON.parse(body);
+	} catch {
+		return Response.json({ error: '请求必须包含 JSON 格式的 content 和 filename' }, { status: 400, headers });
+	}
+	try {
+		const links = importMasqueConfig(payload?.content, payload?.filename);
+		return Response.json({ links }, { headers });
+	} catch (error) {
+		return Response.json({ error: error.message }, { status: 400, headers });
+	}
+}
+
 export function parseNode(line, envScv = false) {
 	if (!line) return null;
 	const str = line.trim();
@@ -774,6 +992,7 @@ export function parseNode(line, envScv = false) {
 	if (lower.startsWith('ssr://')) return parseShadowsocksR(str);
 	if (lower.startsWith('hysteria2://') || lower.startsWith('hy2://')) return parseHysteria2(str);
 	if (lower.startsWith('tuic://')) return parseTuic(str);
+	if (lower.startsWith('masque://')) return parseMasque(str, envScv);
 
 	return null;
 }
@@ -787,6 +1006,20 @@ export function formatHostForUri(server) {
 }
 
 export function nodeToUri(node) {
+	if (node.type === 'masque') {
+		const params = new URLSearchParams();
+		for (const [field, property] of MASQUE_FIELDS) {
+			const value = node[property];
+			if (value === undefined) continue;
+			if (Array.isArray(value)) {
+				for (const item of value) params.append(field, item);
+			} else {
+				params.set(field, String(value));
+			}
+		}
+		return 'masque://' + formatHostForUri(node.server) + ':' + node.port + '?' + params.toString() + '#' + encodeURIComponent(node.name || '');
+	}
+
 	if (node.rawUri) return node.rawUri;
 
 	const host = formatHostForUri(node.server);
@@ -901,7 +1134,9 @@ export function processNodes(rawNodes) {
 
 	for (const node of rawNodes) {
 		if (!node || !node.server || !node.port) continue;
-		const sig = `${node.type}://${node.server}:${node.port}/${node.uuid || node.password || node.cipher || ''}`;
+		const sig = node.type === 'masque'
+			? JSON.stringify([node.type, node.server, node.port, ...MASQUE_FIELDS.map(([, property]) => node[property] ?? null)])
+			: `${node.type}://${node.server}:${node.port}/${node.uuid || node.password || node.cipher || ''}`;
 		if (seenSignatures.has(sig)) continue;
 		seenSignatures.add(sig);
 
@@ -1248,6 +1483,14 @@ function parseSingleClashProxy(lines) {
 	if (firstLine.startsWith('{') && firstLine.endsWith('}')) {
 		return parseInlineClashProxy(firstLine);
 	}
+	// MASQUE 的 smux.brutal-opts 等配置需要解析任意层级，而非固定两层缩进。
+	const itemPrefix = lines[0].match(/^\s*-\s*/);
+	if (!itemPrefix) return null;
+	const itemIndent = itemPrefix[0].length;
+	const mapLines = lines.map((line, index) => index === 0 ? firstLine : line.slice(itemIndent));
+	if (mapLines.some(line => /^type\s*:\s*['"]?masque['"]?\s*(?:#.*)?$/i.test(line))) {
+		return mapDictToProxy(parseYaml(mapLines.join('\n')));
+	}
 
 	const dict = {};
 	let currentSubObjKey = null;
@@ -1371,6 +1614,10 @@ function mapDictToProxy(dict) {
 		server: dict.server,
 		port
 	};
+	if (type === 'masque') {
+		proxy.port = Number(dict.port);
+		return readMasqueOptions(proxy, dict);
+	}
 
 	if (dict.udp !== undefined) {
 		proxy.udp = dict.udp === true || dict.udp === 'true';
@@ -2029,7 +2276,14 @@ export function proxyToClashYaml(p) {
 		lines.push(`    udp: ${p.udp}`);
 	}
 
-	if (p.type === 'vmess') {
+	if (p.type === 'masque') {
+		const options = masqueOptionsToClash(p);
+		// 这两个通用字段已由上面的公共逻辑输出。
+		delete options.udp;
+		delete options['dialer-proxy'];
+		const yaml = dumpYaml(options, 4).trimEnd();
+		if (yaml) lines.push(yaml);
+	} else if (p.type === 'vmess') {
 		lines.push(`    uuid: ${JSON.stringify(p.uuid)}`);
 		if (p.alterId !== undefined) lines.push(`    alterId: ${p.alterId}`);
 		lines.push(`    cipher: ${p.cipher || 'auto'}`);
@@ -2510,7 +2764,7 @@ proxies:
 // ==========================================
 
 export function generateBase64Config(nodes) {
-	const uris = nodes.map(n => nodeToUri(n)).filter(Boolean);
+	const uris = nodes.filter(node => node.type !== 'masque').map(n => nodeToUri(n)).filter(Boolean);
 	return base64Encode(uris.join('\n'));
 }
 
@@ -4066,10 +4320,15 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 		<div class="card-header">
 			<h2 class="card-title">📝 节点与机场订阅列表 (LINK.txt)</h2>
 			<div class="btn-group">
+				<button class="btn" id="masqueImportBtn" onclick="document.getElementById('masqueFileInput').click()">📥 导入 MASQUE 文件</button>
 				<button class="btn" onclick="formatDeduplicate()" title="去除重复行并整理">✨ 去重整理</button>
 				<button class="btn" onclick="clearEditor()" title="清空全部内容">🗑️ 清空</button>
 			</div>
 		</div>
+
+		<input type="file" id="masqueFileInput" accept=".json,.yaml,.yml,application/json,application/yaml,text/yaml" multiple hidden onchange="importMasqueFiles(this)" />
+		<p class="form-desc">导入 usque JSON 或 Clash YAML，自动提取 MASQUE 节点并追加链接。保存后仅加入 Clash / Mihomo 订阅，Base64 订阅不包含 MASQUE。</p>
+		<p class="form-desc" id="masqueImportStatus" role="status" aria-live="polite"></p>
 
 		<div class="editor-header">
 			<div class="editor-stats">
@@ -4078,7 +4337,8 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 			</div>
 		</div>
 
-		<textarea class="editor-textarea" id="content" placeholder="每行填写一个自建节点链接 (vless://, vmess://, trojan://, ss://, hy2://) 或机场远程订阅链接 (支持 Base64 / Clash YAML / 明文链接)..." oninput="updateStats()">${content}</textarea>
+		<textarea class="editor-textarea" id="content" placeholder="每行填写一个自建节点链接 (vless://, vmess://, trojan://, ss://, hy2://, masque://) 或机场远程订阅链接 (支持 Base64 / Clash YAML / 明文链接)..." oninput="updateStats()">${content}</textarea>
+		<p style="margin:8px 0 0;color:var(--text-muted);font-size:13px;">MASQUE 节点格式：<code>masque://服务器:443?private-key=...&amp;public-key=...&amp;ip=172.16.0.2%2F32#名称</code>。参数值请使用 URL 编码，订阅选择 Clash / Mihomo 格式。</p>
 		<p style="margin:8px 0 0;color:var(--text-muted);font-size:13px;">Clash / Mihomo 链式中转格式：<code>dialer-proxy:// 节点A名称,节点B名称#生成的节点名称</code>。始终新增节点并保留 A；省略 <code>#名称</code> 时默认命名为 <code>A名称-B地区码</code>。无效规则会被忽略，Base64 订阅不处理此行。</p>
 		<p style="margin:4px 0 0;color:var(--text-muted);font-size:13px;">Cloudflare 优选 IP 扩展格式：<code>cfip:// 节点或域名匹配 => 优选IP1#别名1, 优选IP2:端口#别名2</code>（加 <code>replace:</code> 前缀可替换原节点，省略 <code>=&gt;</code> 默认匹配全部 CDN 节点；同时对 Clash 与 Base64/Loon 订阅生效）。</p>
 
@@ -4210,6 +4470,55 @@ function updateStats() {
 	});
 	document.getElementById('nodeCount').textContent = '📦 节点/订阅: ' + nodeLines.length + ' 条';
 	document.getElementById('charCount').textContent = '🔤 字符数: ' + text.length;
+}
+
+async function importMasqueFiles(input) {
+	const files = Array.from(input.files || []);
+	if (!files.length) return;
+	const button = document.getElementById('masqueImportBtn');
+	const status = document.getElementById('masqueImportStatus');
+	button.disabled = true;
+	status.textContent = '正在解析 MASQUE 文件...';
+	let added = 0;
+	let duplicates = 0;
+	const errors = [];
+	try {
+		for (const file of files) {
+			try {
+				if (file.size > ${MAX_MASQUE_IMPORT_BYTES}) throw new Error('文件不能超过 1 MiB');
+				const endpoint = new URL(window.location.href);
+				endpoint.searchParams.set('import', 'masque');
+				const response = await fetch(endpoint.href, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ filename: file.name, content: await file.text() })
+				});
+				if (!response.headers.get('Content-Type')?.includes('application/json')) throw new Error('导入失败，请刷新管理页面后重试');
+				const result = await response.json();
+				if (!response.ok) throw new Error(result.error || '解析失败');
+				const editor = document.getElementById('content');
+				const seen = new Set(editor.value.split('\\n').map(line => line.trim()));
+				const links = result.links.filter(link => {
+					if (seen.has(link)) { duplicates++; return false; }
+					seen.add(link);
+					return true;
+				});
+				if (links.length) {
+					editor.value += (editor.value && !editor.value.endsWith('\\n') ? '\\n' : '') + links.join('\\n');
+					added += links.length;
+					markDirty();
+					updateStats();
+				}
+			} catch (error) {
+				errors.push(file.name + '：' + error.message);
+			}
+		}
+		status.textContent = '已追加 ' + added + ' 个 MASQUE 节点，跳过 ' + duplicates + ' 个重复链接。' + (added ? '请检查后点击“保存所有配置”。' : '') + (errors.length ? ' ' + errors.join('；') : '');
+		showToast(added ? 'MASQUE 链接已加入列表，保存后生效' : (errors.length ? '文件解析失败，请查看导入提示' : '没有新的 MASQUE 节点'));
+	} finally {
+		button.disabled = false;
+		input.value = '';
+	}
 }
 
 function formatDeduplicate() {

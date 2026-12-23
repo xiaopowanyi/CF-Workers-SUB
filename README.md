@@ -28,7 +28,7 @@
    - 严格根据节点链接填写的参数生成配置，不强制注入 `client-fingerprint`、`skip-cert-verify` 等默认字段，把控制权还给客户端自行处理默认策略。
    - 支持通过 `SCV` 环境变量控制证书验证全局策略。
 5. **多格式与多协议深度支持：**
-   - 协议支持：VLESS（含 Reality / XTLS / WS / gRPC）、VMess、Trojan、Shadowsocks (SS)、ShadowsocksR (SSR)、Hysteria 2 (Hy2)、TUIC 等。
+   - 协议支持：VLESS（含 Reality / XTLS / WS / gRPC）、VMess、Trojan、Shadowsocks (SS)、ShadowsocksR (SSR)、Hysteria 2 (Hy2)、TUIC，以及 MASQUE（支持通过本项目的链接格式汇聚并生成 Mihomo 配置）。
    - 订阅聚合：支持聚合明文节点、Base64 订阅，以及**直接从远程 Clash YAML 订阅中提取 proxies 节点**。
 6. **便捷的 Web 可视化管理面板：**
    - 绑定 KV 并设置随机的 `TOKEN` 后，访问 `/{TOKEN}` 即可进入管理面板，在线编辑保存节点列表、SUBCONFIG 规则集、GHPROXY 镜像中继与 OVERRIDE 覆写配置，并自动生成快捷二维码。
@@ -79,6 +79,63 @@
 - **指定规则配置**：`https://你的域名/auto?clash&config=https://.../custom.ini`
 - **指定/切换覆写配置**：`https://你的域名/auto?clash&override=https://.../override.yaml`（简写 `&ov=...`）
 - **临时禁用覆写**：`https://你的域名/auto?clash&override=none`
+
+### MASQUE 链接汇聚（Clash / Mihomo）
+
+在后台节点列表或环境变量 `LINK` 中，每行填写一条 MASQUE 链接；Worker 会解析参数、加入自动汇聚与策略组，并通过 `?clash` 输出 Mihomo 的 `type: masque` 配置。远程明文、Base64 和 Clash YAML 订阅中的 MASQUE 节点也支持汇聚。
+
+也可以点击后台节点列表右上方的 **“导入 MASQUE 文件”**，选择 usque 导出的 `.json` 或 Clash `.yaml` / `.yml` 文件（支持多选，单个文件最大 1 MiB）。后端解析完成后，会把生成的 `masque://` 链接追加到编辑框；检查后点击 **“保存所有配置”** 生效。导入会跳过重复链接，并显示各文件的解析错误。
+
+- usque JSON：读取 `private_key`、`endpoint_pub_key`、`ipv4`、`ipv6`，自动清理公钥的 PEM 头尾和换行；按文件实际提供的 `endpoint_v4`、`endpoint_v6`、`endpoint_h2_v4`、`endpoint_h2_v6` 分别生成 QUIC / H2 节点。端口未提供时使用 443，启用 UDP；不会把设备 ID 等账号管理字段写入链接。
+- Clash YAML：提取 `proxies` 中的 MASQUE 节点，保留专用参数、通用出站字段和嵌套配置。其他协议节点不会作为 MASQUE 导入。
+- **MASQUE 只加入 Clash / Mihomo 订阅。** `?b64` / `?base64` 和自适应选择 Base64 时，都会排除 MASQUE，保留其他协议节点。
+
+下面是本项目约定的输入格式，替换服务器、密钥和地址后即可使用：
+
+```text
+masque://masque.example.com:443?private-key=CLIENT_ECDSA_KEY&public-key=SERVER_ECDSA_KEY&ip=172.16.0.2%2F32&network=quic&udp=true#MASQUE
+```
+
+| 参数 | 说明 |
+|---|---|
+| `private-key` / `public-key` | 必填，Base64 编码的 ECDSA 客户端私钥 / 服务器公钥，使用实际 MASQUE 配置中的值 |
+| `ip` / `ipv6` | 本地隧道地址，如 `172.16.0.2/32`、`fd00::2/128`；普通 QUIC / H2 模式至少填写一项 |
+| `network` | 可选：`quic`（Mihomo 默认值）、`h2`、`h3-l4proxy`；后者不支持 UDP，应填写 `udp=false` |
+| `sni` / `uri` | 可选，服务器 SNI / CONNECT URI |
+| `mtu` / `udp` | 可选，MTU / 是否启用 UDP；布尔值支持 `true/false` 和 `1/0` |
+| `skip-cert-verify` / `handshake-timeout` | 可选，跳过证书验证 / 握手超时秒数，保留显式的 `false` 和 `0` |
+| `remote-dns-resolve` / `dns` | 可选，远程 DNS 开关 / DNS 地址列表；多个 DNS 用逗号分隔或重复填写 `dns=` |
+| `congestion-controller` / `cwnd` / `bbr-profile` | 可选，QUIC 拥塞控制参数 |
+| `ip-stack.mode` / `ip-stack.congestion-controller` | 可选，对应 Mihomo 中嵌套的 `ip-stack` 配置 |
+| `dialer-proxy` | 可选，指定中转节点名称 |
+| `ip-version` | 可选，出站 IP 策略：`dual`、`ipv4`、`ipv6`、`ipv4-prefer`、`ipv6-prefer` |
+| `interface-name` / `routing-mark` | 可选，绑定的网卡名称 / 路由标记整数 |
+| `tfo` / `mptcp` | 可选，TCP Fast Open / Multi Path TCP；仅对 TCP 传输生效 |
+| `name-cert-verify` | 可选，保留内核同名字段；当前 Mihomo MASQUE 中是占位参数，不改变证书名称校验行为 |
+| `smux.enabled` / `smux.protocol` | 可选，多路复用开关 / 协议（`smux`、`yamux`、`h2mux`） |
+| `smux.max-connections` / `smux.min-streams` / `smux.max-streams` | 可选，多路复用连接数及流数量参数 |
+| `smux.statistic` / `smux.only-tcp` / `smux.padding` | 可选，连接统计 / 仅 TCP / 填充开关 |
+| `smux.brutal-opts.enabled` / `smux.brutal-opts.up` / `smux.brutal-opts.down` | 可选，TCP Brutal 开关 / 上传 / 下载带宽，支持内核接受的带宽值与单位 |
+
+嵌套字段在链接中用点号表示，如 `&smux.enabled=true&smux.brutal-opts.up=50`，后端会还原为多层 YAML。`smux` 需要服务端支持 sing-mux；连接数和流数量的组合限制请遵循 [Mihomo 通用字段文档](https://wiki.metacubex.one/config/proxies/)。
+
+所有参数值使用 URL 编码，尤其密钥中的 `+`、`/`、`=` 应编码为 `%2B`、`%2F`、`%3D`。可以用 JavaScript 自动生成链接，避免手动编码：
+
+```javascript
+const params = new URLSearchParams({
+  'private-key': '实际的Base64客户端ECDSA私钥',
+  'public-key': '实际的Base64服务器ECDSA公钥',
+  ip: '172.16.0.2/32',
+  network: 'quic',
+  udp: 'true'
+});
+const link = 'masque://masque.example.com:443?' + params.toString() + '#' + encodeURIComponent('香港 MASQUE');
+console.log(link);
+```
+
+服务器和端口必须显式填写，IPv6 服务器使用 `[IPv6]:端口` 格式。未填写的可选参数不注入默认值；缺失必要字段或参数类型不合法的节点会被忽略。去重时会区分密钥、隧道地址和其他 MASQUE 参数，保留同一服务器的不同配置。
+
+上述 `masque://` 是本项目的汇聚输入格式。客户端使用 `?clash` 订阅获取生成的 YAML，并使用支持 MASQUE 的 Mihomo 内核；Base64 订阅不输出这些链接。字段含义见 [Mihomo MASQUE 官方文档](https://wiki.metacubex.one/config/proxies/masque/)。
 
 ### 节点链式中转（仅 Clash / Mihomo）
 
