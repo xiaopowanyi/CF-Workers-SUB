@@ -238,6 +238,45 @@ test('Clash YAML import extracts only MASQUE nodes and retains their nested sett
     assert.throws(() => importMasqueConfig('a'.repeat(1024 * 1024 + 1)), /1 MiB/);
 });
 
+test('Stash WARP YAML H3 proxies import as Mihomo QUIC while retaining tunnel fields', () => {
+    const stashYaml = [
+        'mode: rule',
+        'dns:',
+        '  nameserver:',
+        "    - '1.1.1.1'",
+        '  follow-rule: true',
+        'proxies:',
+        '  - name: WARP-MASQUE',
+        '    type: masque',
+        "    server: '162.159.192.1'",
+        '    port: 443',
+        '    network: h3',
+        '    sni: maps.google.com',
+        "    private-key: 'client+key/=='",
+        "    public-key: 'server+key/=='",
+        "    ip: '172.16.0.2/32'",
+        "    ipv6: 'fd00::2/128'",
+        '    dns:',
+        "      - '1.1.1.1'",
+        'rules:',
+        '  - MATCH,WARP-MASQUE'
+    ].join('\n');
+    const imported = importMasqueConfig(stashYaml, 'Stash-WARP-iOS.yaml');
+    assert.equal(imported.length, 1);
+    const node = parseMasque(imported[0]);
+    assert.equal(node.name, 'WARP-MASQUE');
+    assert.equal(node.network, 'quic');
+    assert.equal(node.sni, 'maps.google.com');
+    assert.equal(node.privateKey, 'client+key/==');
+    assert.equal(node.publicKey, 'server+key/==');
+    assert.equal(node.ip, '172.16.0.2/32');
+    assert.equal(node.ipv6, 'fd00::2/128');
+    assert.deepEqual(node.dns, ['1.1.1.1']);
+    const mihomoProxy = parseYaml('proxies:\n' + proxyToClashYaml(node)).proxies[0];
+    assert.equal(mihomoProxy.network, 'quic');
+    assert.equal(mihomoProxy.type, 'masque');
+});
+
 test('MASQUE import endpoint requires admin access and returns links without saving to KV', async () => {
     const writes = [];
     const env = { TOKEN: 'admin', GUESTTOKEN: 'guest', KV: { put: async (...args) => writes.push(args) } };
@@ -274,7 +313,7 @@ test('MASQUE appears only in Clash output while mixed Base64 subscriptions keep 
     assert.equal(base64Decode(generateBase64Config([parseMasque(makeUri()), parseNode(trojan)])), trojan);
 });
 
-test('Admin file import appends links, handles per-file errors and waits for explicit save', async () => {
+async function createMasqueDialogHarness() {
     const writes = [];
     const env = {
         TOKEN: 'admin', OVERRIDE: 'none',
@@ -284,32 +323,173 @@ test('Admin file import appends links, handles per-file errors and waits for exp
     assert.ok(html.includes('id="masqueFileInput"'));
     const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
     new vm.Script(script);
-    const functionSource = script.slice(script.indexOf('async function importMasqueFiles'), script.indexOf('function formatDeduplicate'));
-    const elements = new Map([
-        ['content', { value: 'trojan://example@other.example.com:443#Existing' }],
-        ['masqueImportBtn', { disabled: false }], ['masqueImportStatus', { textContent: '' }]
-    ]);
+    const functionSource = script.slice(script.indexOf('let masqueImportLinks'), script.indexOf('function formatDeduplicate'));
+    const makeElement = () => ({
+        value: '', checked: false, disabled: false, hidden: false, textContent: '', children: [], listeners: {},
+        replaceChildren() { this.children = []; },
+        appendChild(child) { this.children.push(child); },
+        addEventListener(name, listener) { this.listeners[name] = listener; },
+        showModal() { this.open = true; }, close() { this.open = false; }
+    });
+    const elements = new Map([...html.matchAll(/id="(masque[^"]+)"/g)].map(match => [match[1], makeElement()]));
+    elements.set('content', { value: 'trojan://example@other.example.com:443#Existing' });
     let dirtyCount = 0;
     const context = vm.createContext({
-        document: { getElementById: id => elements.get(id) },
+        document: { getElementById: id => elements.get(id), createElement: makeElement },
         window: { location: { href: 'https://worker.example.com/admin' } },
         URL, markDirty: () => dirtyCount++, updateStats: () => {}, showToast: () => {},
         fetch: (url, options) => worker.fetch(new Request(url, options), env)
     });
     vm.runInContext(functionSource, context);
-    const content = JSON.stringify(makeUsqueConfig({ endpoint_h2_v4: '', endpoint_h2_v6: '' }));
-    const input = { value: 'selected', files: [
-        { name: 'bad.json', size: 3, text: async () => '{no' },
-        { name: 'config.json', size: content.length, text: async () => content }
-    ] };
+    return { context, elements, writes, get dirtyCount() { return dirtyCount; } };
+}
+
+function usqueInput(overrides = {}) {
+    const content = JSON.stringify(makeUsqueConfig(overrides));
+    return { value: 'selected', files: [{ name: 'config.json', size: content.length, text: async () => content }] };
+}
+
+test('Admin dialog previews files and editable SNI/DNS without filling until the button is clicked', async () => {
+    const harness = await createMasqueDialogHarness();
+    const { context, elements, writes } = harness;
+    const initialEditor = elements.get('content').value;
+    context.openMasqueImport();
+    assert.equal(elements.get('masqueImportDialog').open, true);
+    const input = usqueInput();
     await context.importMasqueFiles(input);
-    assert.equal(elements.get('content').value.split('\n').length, 3);
-    assert.equal(dirtyCount, 1);
-    assert.deepEqual(writes, []);
-    assert.equal(elements.get('masqueImportBtn').disabled, false);
     assert.equal(input.value, '');
+    assert.equal(elements.get('content').value, initialEditor);
+    assert.equal(harness.dirtyCount, 0);
+    assert.deepEqual(writes, []);
+    assert.equal(elements.get('masqueCandidate').children.length, 4);
+    assert.equal(elements.get('masqueImportControls').hidden, false);
+    assert.ok(!elements.get('masqueSourcePreview').textContent.includes('client+key/=='));
+    assert.match(elements.get('masqueSourcePreview').textContent, /已隐藏/);
+    let preview = parseMasque(elements.get('masqueLinkPreview').value);
+    assert.equal(preview.sni, 'maps.google.com');
+    assert.deepEqual(preview.dns, ['1.1.1.1']);
+    assert.equal(preview.remoteDnsResolve, true);
+    assert.equal(preview.ip, '172.16.0.2/32');
+    assert.equal(preview.ipv6, 'fd00::2/128');
+    elements.get('masqueName').value = 'Chosen MASQUE';
+    elements.get('masqueSni').value = 'tunnel.example.com';
+    elements.get('masqueDns').value = '1.1.1.1, tls://1.0.0.1';
+    elements.get('masqueNetwork').value = 'h2';
+    elements.get('masquePort').value = '8443';
+    elements.get('masqueMtu').value = '1280';
+    elements.get('masqueUri').value = 'https://example.com/connect?account=demo';
+    elements.get('masqueSkipCertVerify').value = 'false';
+    context.updateMasqueLinkPreview();
+    const chosenLink = elements.get('masqueLinkPreview').value;
+    preview = parseMasque(chosenLink);
+    assert.equal(preview.name, 'Chosen MASQUE');
+    assert.equal(preview.sni, 'tunnel.example.com');
+    assert.deepEqual(preview.dns, ['1.1.1.1', 'tls://1.0.0.1']);
+    assert.equal(preview.network, 'h2');
+    assert.equal(preview.port, 8443);
+    assert.equal(preview.mtu, 1280);
+    assert.equal(preview.skipCertVerify, false);
+    assert.equal(preview.uri, 'https://example.com/connect?account=demo');
+    assert.equal(elements.get('content').value, initialEditor);
+    context.insertMasqueLink();
+    assert.equal(elements.get('content').value, initialEditor + '\n' + chosenLink);
+    assert.equal(harness.dirtyCount, 1);
+    assert.equal(elements.get('masqueImportDialog').open, false);
+    assert.deepEqual(writes, []);
+});
+
+test('Admin dialog rejects invalid edits, preserves advanced settings and clears stale imports', async () => {
+    const { context, elements, writes } = await createMasqueDialogHarness();
+    const originalEditor = elements.get('content').value;
+    await context.importMasqueFiles(usqueInput());
+    elements.get('masqueMtu').value = '1280oops';
+    context.updateMasqueLinkPreview();
+    assert.equal(elements.get('masqueFillBtn').disabled, true);
+    assert.equal(elements.get('masqueLinkPreview').value, '');
+    context.insertMasqueLink();
+    assert.equal(elements.get('content').value, originalEditor);
+    elements.get('masqueMtu').value = '';
+    elements.get('masqueServer').value = 'bad.example.com/path';
+    context.updateMasqueLinkPreview();
+    assert.equal(elements.get('masqueFillBtn').disabled, true);
+    elements.get('masqueCandidate').value = '1';
+    context.loadMasqueCandidate();
+    assert.equal(parseMasque(elements.get('masqueLinkPreview').value).server, '2001:db8::1');
+    elements.get('masqueUseSni').checked = false;
+    elements.get('masqueUseDns').checked = false;
+    elements.get('masqueRemoteDnsResolve').checked = false;
+    context.updateMasqueLinkPreview();
+    const withoutDns = parseMasque(elements.get('masqueLinkPreview').value);
+    assert.equal(withoutDns.sni, undefined);
+    assert.equal(withoutDns.dns, undefined);
+    assert.equal(withoutDns.remoteDnsResolve, false);
+    context.closeMasqueImport();
+    assert.equal(elements.get('content').value, originalEditor);
+    assert.equal(elements.get('masqueLinkPreview').value, '');
+    assert.equal(elements.get('masqueSourcePreview').textContent, '');
+    await context.importMasqueFiles(usqueInput());
+    await context.importMasqueFiles({ value: 'bad', files: [{ name: 'bad.json', size: 3, text: async () => '{no' }] });
+    assert.equal(elements.get('masqueFillBtn').disabled, true);
+    assert.equal(elements.get('masqueLinkPreview').value, '');
     assert.match(elements.get('masqueImportStatus').textContent, /bad.json/);
+    assert.deepEqual(writes, []);
+});
+
+test('Admin dialog retains nested YAML fields and skips duplicate links on explicit insertion', async () => {
+    const { context, elements, writes } = await createMasqueDialogHarness();
+    const node = parseMasque(makeUri({
+        sni: 'original.example.com', dns: 'tls://1.0.0.1', 'remote-dns-resolve': 'false',
+        'smux.enabled': 'false', 'smux.brutal-opts.up': '50', 'handshake-timeout': '0'
+    }));
+    const content = 'proxies:\n' + proxyToClashYaml(node);
+    const input = { value: 'file', files: [{ name: 'nodes.yaml', size: content.length, text: async () => content }] };
     await context.importMasqueFiles(input);
-    assert.equal(elements.get('content').value.split('\n').length, 3);
-    assert.match(elements.get('masqueImportStatus').textContent, /跳过 2 个重复/);
+    assert.equal(elements.get('masqueSni').value, 'original.example.com');
+    assert.equal(elements.get('masqueRemoteDnsResolve').checked, false);
+    const preview = parseMasque(elements.get('masqueLinkPreview').value);
+    assert.equal(preview.smuxEnabled, false);
+    assert.equal(preview.smuxBrutalUp, '50');
+    assert.equal(preview.handshakeTimeout, 0);
+    assert.deepEqual(preview.dns, ['tls://1.0.0.1']);
+    assert.ok(!elements.get('masqueSourcePreview').textContent.includes('client+key/=='));
+    const chosenLink = elements.get('masqueLinkPreview').value;
+    context.insertMasqueLink();
+    const afterInsert = elements.get('content').value;
+    await context.importMasqueFiles(input);
+    assert.equal(elements.get('masqueLinkPreview').value, chosenLink);
+    context.insertMasqueLink();
+    assert.equal(elements.get('content').value, afterInsert);
+    assert.deepEqual(writes, []);
+});
+
+test('Admin dialog ignores a late file response after closing the preview', async () => {
+    const { context, elements } = await createMasqueDialogHarness();
+    const originalFetch = context.fetch;
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    context.fetch = async (...args) => { await gate; return originalFetch(...args); };
+    const importing = context.importMasqueFiles(usqueInput());
+    context.closeMasqueImport();
+    release();
+    await importing;
+    assert.equal(elements.get('masqueImportControls').hidden, true);
+    assert.equal(elements.get('masqueLinkPreview').value, '');
+});
+
+test('Admin dialog keeps valid files from a multi-file selection and switches source previews', async () => {
+    const harness = await createMasqueDialogHarness();
+    const { context, elements } = harness;
+    const input = usqueInput({ name: 'First' });
+    const next = usqueInput({ name: 'Second', endpoint_v4: '162.159.192.2' });
+    next.files[0].name = 'second.json';
+    input.files.push({ name: 'bad.json', size: 3, text: async () => '{no' }, next.files[0]);
+    await context.importMasqueFiles(input);
+    assert.equal(elements.get('masqueCandidate').children.length, 8);
+    assert.match(elements.get('masqueImportStatus').textContent, /bad.json/);
+    assert.equal(harness.dirtyCount, 0);
+    elements.get('masqueCandidate').value = '4';
+    context.loadMasqueCandidate();
+    assert.equal(elements.get('masqueFileName').textContent, 'second.json');
+    assert.match(elements.get('masqueSourcePreview').textContent, /162\.159\.192\.2/);
+    assert.equal(parseMasque(elements.get('masqueLinkPreview').value).server, '162.159.192.2');
 });

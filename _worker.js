@@ -113,7 +113,7 @@ export default {
 		let reqToken = token;
 		if (!reqToken && pathSegments.length > 0) {
 			if (pathSegments[0] !== 'sub' && pathSegments[0] !== 'rule') {
-				reqToken = pathSegments[0];
+				reqToken = safeDecodeURIComponent(pathSegments[0]);
 			}
 		}
 
@@ -198,7 +198,7 @@ export default {
 				await sendMessage(`#编辑订阅 ${FileName}`, request.headers.get('CF-Connecting-IP'), `UA: ${userAgentHeader}\n域名: ${url.hostname}\n入口: ${url.pathname + url.search}`, BotToken, ChatID);
 				return await renderKVPage(request, env, 'LINK.txt', 访客订阅, currentSubConfig, currentGhProxy, currentOverride, mytoken, FileName);
 			} else {
-				currentMainData = await env.KV.get('LINK.txt') || currentMainData;
+				currentMainData = (await env.KV.get('LINK.txt')) ?? currentMainData;
 			}
 		} else {
 			currentMainData = env.LINK || currentMainData;
@@ -277,6 +277,7 @@ export default {
 
 		// MASQUE 仅用于 Clash / Mihomo；先过滤再去重，避免改变其他订阅的节点名称。
 		const mergedNodes = [...parsedDirectNodes, ...clashParsedProxies];
+		if (envScv) for (const node of clashParsedProxies) node.skipCertVerify = true;
 		const allNodes = processNodes(outputFormat === 'clash' ? mergedNodes : mergedNodes.filter(node => node.type !== 'masque'));
 
 		// 应用 Cloudflare 优选 IP 扩展指令（同时作用于 Clash / Mihomo 与 Base64 / Loon 订阅）
@@ -289,6 +290,8 @@ export default {
 
 		// 构建响应头
 		const responseHeaders = {
+			"Cache-Control": "no-store",
+			"X-Content-Type-Options": "nosniff",
 			"Profile-Update-Interval": `${SUBUpdateTime}`,
 			"Profile-web-page-url": request.url.split('?')[0]
 		};
@@ -306,8 +309,8 @@ export default {
 			const origin = (url.origin && url.origin !== 'null') ? url.origin : `https://${url.host}`;
 			const isFlush = url.searchParams.has('flush') || url.searchParams.has('refresh') || url.searchParams.has('nocache');
 			const workerRuleBase = isFlush
-				? `${origin}/${effectiveToken}/rule?flush=1`
-				: `${origin}/${effectiveToken}/rule`;
+				? `${origin}/${encodeURIComponent(effectiveToken)}/rule?flush=1`
+				: `${origin}/${encodeURIComponent(effectiveToken)}/rule`;
 
 			// 根据当前选择或配置的 SUBCONFIG 解析规则与分组
 			const subConfigParsed = await loadSubConfig(currentSubConfig, currentGhProxy);
@@ -849,6 +852,8 @@ function readMasqueOptions(proxy, options, envScv = false) {
 			if (!value.trim()) continue;
 			// URLSearchParams 会把未转义的 + 当作空格；Base64 密钥中的空格还原为 +。
 			value = field === 'private-key' || field === 'public-key' ? value.replaceAll(' ', '+') : value.trim();
+			// Stash labels its HTTP/3 MASQUE transport "h3"; Mihomo uses "quic".
+			if (field === 'network' && value.toLowerCase() === 'h3') value = 'quic';
 		}
 		proxy[property] = value;
 	}
@@ -857,6 +862,19 @@ function readMasqueOptions(proxy, options, envScv = false) {
 	if (!Number.isInteger(proxy.port) || proxy.port < 1 || proxy.port > 65535) return null;
 	if (proxy.network && !['quic', 'h2', 'h3-l4proxy'].includes(proxy.network)) return null;
 	if (proxy.network !== 'h3-l4proxy' && !proxy.ip && !proxy.ipv6) return null;
+	if (proxy.network === 'h3-l4proxy' && proxy.udp === true) return null;
+	for (const [field, family, maxPrefix] of [['ip', 4, 32], ['ipv6', 6, 128]]) {
+		if (!proxy[field]) continue;
+		const parts = proxy[field].split('/');
+		if (parts.length > 2 || (parts.length === 2 && (!/^[0-9]+$/.test(parts[1]) || Number(parts[1]) > maxPrefix))) return null;
+		const address = parts[0];
+		if (family === 4) {
+			if (address.split('.').length !== 4 || !address.split('.').every(part => /^(0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255)) return null;
+		} else {
+			try { if (!address.includes(':') || !new URL('https://[' + address + ']').hostname.startsWith('[')) return null; }
+			catch { return null; }
+		}
+	}
 	if (envScv) proxy.skipCertVerify = true;
 	return proxy;
 }
@@ -1131,23 +1149,24 @@ export function processNodes(rawNodes) {
 	const unique = [];
 	const seenSignatures = new Set();
 	const nameCounts = new Map();
+	const usedNames = new Set();
+	const canonicalize = value => Array.isArray(value) ? value.map(canonicalize) : isObject(value)
+		? Object.fromEntries(Object.keys(value).filter(key => value[key] !== undefined).sort().map(key => [key, canonicalize(value[key])]))
+		: value;
 
 	for (const node of rawNodes) {
 		if (!node || !node.server || !node.port) continue;
-		const sig = node.type === 'masque'
-			? JSON.stringify([node.type, node.server, node.port, ...MASQUE_FIELDS.map(([, property]) => node[property] ?? null)])
-			: `${node.type}://${node.server}:${node.port}/${node.uuid || node.password || node.cipher || ''}`;
+		const { name: originalName, rawUri, ...settings } = node;
+		const sig = JSON.stringify(canonicalize(settings));
 		if (seenSignatures.has(sig)) continue;
 		seenSignatures.add(sig);
 
-		let name = node.name || `${node.type}-${node.server}:${node.port}`;
-		if (nameCounts.has(name)) {
-			const count = nameCounts.get(name) + 1;
-			nameCounts.set(name, count);
-			name = `${name} ${count}`;
-		} else {
-			nameCounts.set(name, 1);
-		}
+		const baseName = originalName || `${node.type}-${node.server}:${node.port}`;
+		let name = baseName;
+		let count = nameCounts.get(baseName) || 1;
+		while (usedNames.has(name)) name = baseName + ' ' + (++count);
+		nameCounts.set(baseName, count);
+		usedNames.add(name);
 		node.name = name;
 		unique.push(node);
 	}
@@ -1516,10 +1535,11 @@ function parseSingleClashProxy(lines) {
 		if (colonIdx === -1) continue;
 
 		const key = line.slice(0, colonIdx).trim();
+		if (!isSafeConfigKey(key)) { currentSubObjKey = null; currentSubSubObjKey = null; continue; }
 		let val = line.slice(colonIdx + 1).trim();
 
 		if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-			val = val.slice(1, -1);
+			val = parseYamlValue(val);
 		}
 
 		if (indent <= 4 && !rawLine.startsWith('      ')) {
@@ -1585,12 +1605,13 @@ function parseInlineDict(inner) {
 		const colonIdx = part.indexOf(':');
 		if (colonIdx === -1) continue;
 		const k = part.slice(0, colonIdx).trim();
+		if (!isSafeConfigKey(k)) continue;
 		let v = part.slice(colonIdx + 1).trim();
 		if (v.startsWith('{') && v.endsWith('}')) {
 			dict[k] = parseInlineDict(v.slice(1, -1));
 		} else {
 			if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
-				v = v.slice(1, -1);
+				v = parseYamlValue(v);
 			}
 			dict[k] = v;
 		}
@@ -1900,6 +1921,21 @@ export function getRequestHeadersForUrl(url) {
 	return headers;
 }
 
+async function fetchTextWithTimeout(url, timeoutMs) {
+	const controller = new AbortController();
+	const timeout = setTimeout(() => controller.abort(), timeoutMs);
+	try {
+		const response = await fetch(url, { signal: controller.signal, headers: getRequestHeadersForUrl(url) });
+		if (!response.ok) {
+			await response.body?.cancel();
+			return '';
+		}
+		return await response.text();
+	} finally {
+		clearTimeout(timeout);
+	}
+}
+
 export async function handleRuleProxyRequest(request, targetUrl, env = {}) {
 	const cleanUrl = normalizeTargetUrl(targetUrl);
 	if (!cleanUrl.startsWith('http://') && !cleanUrl.startsWith('https://')) {
@@ -1970,45 +2006,36 @@ export async function handleRuleProxyRequest(request, targetUrl, env = {}) {
 	const candidates = getFailoverUrls(cleanUrl);
 	for (const cand of candidates) {
 		try {
-			const controller = new AbortController();
-			const timeout = setTimeout(() => controller.abort(), 4000);
 			const fetchUrl = isForceRefresh
 				? `${cand}${cand.includes('?') ? '&' : '?'}_t=${now}`
 				: cand;
-			const resp = await fetch(fetchUrl, {
-				signal: controller.signal,
-				headers: getRequestHeadersForUrl(cand)
-			});
-			clearTimeout(timeout);
-			if (resp.ok) {
-				const rawBody = await resp.text();
-				if (rawBody && rawBody.trim().length > 0) {
-					// 依据目标格式对规则内容进行规范化适配
-					const processedText = targetFormat === 'text'
-						? cleanTextRuleList(rawBody)
-						: convertRuleListToYaml(rawBody);
+			const rawBody = await fetchTextWithTimeout(fetchUrl, 4000);
+			if (rawBody && rawBody.trim().length > 0) {
+				// 依据目标格式对规则内容进行规范化适配
+				const processedText = targetFormat === 'text'
+					? cleanTextRuleList(rawBody)
+					: convertRuleListToYaml(rawBody);
 
-					// 写入内存缓存 (控制缓存上限防止内存膨胀)
-					setCacheWithLimit(ruleMemoryCache, cacheId, { text: processedText, time: now }, MAX_CACHE_ENTRIES);
+				// 写入内存缓存 (控制缓存上限防止内存膨胀)
+				setCacheWithLimit(ruleMemoryCache, cacheId, { text: processedText, time: now }, MAX_CACHE_ENTRIES);
 
-					const headers = new Headers();
-					headers.set('Content-Type', targetFormat === 'text' ? 'text/plain; charset=utf-8' : 'text/yaml; charset=utf-8');
-					headers.set('Cache-Control', 'public, max-age=86400');
-					headers.set('Access-Control-Allow-Origin', '*');
-					headers.set('X-Relay-Source', cand);
-					headers.set('X-Rule-Format', targetFormat);
-					headers.set('X-Cache-Status', isForceRefresh ? 'REFRESHED' : 'MISS');
+				const headers = new Headers();
+				headers.set('Content-Type', targetFormat === 'text' ? 'text/plain; charset=utf-8' : 'text/yaml; charset=utf-8');
+				headers.set('Cache-Control', 'public, max-age=86400');
+				headers.set('Access-Control-Allow-Origin', '*');
+				headers.set('X-Relay-Source', cand);
+				headers.set('X-Rule-Format', targetFormat);
+				headers.set('X-Cache-Status', isForceRefresh ? 'REFRESHED' : 'MISS');
 
-					const response = new Response(processedText, { status: 200, headers });
-					if (cache) {
-						try {
-							await cache.put(cacheKey, response.clone());
-						} catch (cacheErr) {
-							console.warn('Edge cache put error:', cacheErr);
-						}
+				const response = new Response(processedText, { status: 200, headers });
+				if (cache) {
+					try {
+						await cache.put(cacheKey, response.clone());
+					} catch (cacheErr) {
+						console.warn('Edge cache put error:', cacheErr);
 					}
-					return response;
 				}
+				return response;
 			}
 		} catch (err) {
 			console.warn(`Fetch candidate ${cand} failed: ${err.message}`);
@@ -2091,17 +2118,11 @@ export async function loadSubConfig(url, ghProxy = 'worker') {
 		const candidates = getFailoverUrls(cleanSource, ghProxy && ghProxy.startsWith('http') ? ghProxy : '');
 		for (const cand of candidates) {
 			try {
-				const controller = new AbortController();
-				const timeout = setTimeout(() => controller.abort(), 3500);
-				const res = await fetch(cand, { signal: controller.signal, headers: getRequestHeadersForUrl(cand) });
-				clearTimeout(timeout);
-				if (res.ok) {
-					const text = await res.text();
-					if (text && text.trim().length > 0) {
-						const parsed = parseSubConfig(text);
-						setCacheWithLimit(subConfigCache, cleanSource, { parsed, time: now }, MAX_CACHE_ENTRIES);
-						return parsed;
-					}
+				const text = await fetchTextWithTimeout(cand, 3500);
+				if (text && text.trim().length > 0) {
+					const parsed = parseSubConfig(text);
+					setCacheWithLimit(subConfigCache, cleanSource, { parsed, time: now }, MAX_CACHE_ENTRIES);
+					return parsed;
 				}
 			} catch (e) {
 				console.warn(`Fetch subConfig candidate ${cand} failed:`, e.message);
@@ -2442,7 +2463,7 @@ socks-port: 7891
 allow-lan: true
 mode: rule
 log-level: info
-external-controller: :9090
+external-controller: 127.0.0.1:9090
 
 dns:
   enable: true
@@ -2813,7 +2834,10 @@ function parseYamlValue(val) {
 	if (/^-?\d+$/.test(val)) return parseInt(val, 10);
 	if (/^-?\d+\.\d+$/.test(val)) return parseFloat(val);
 	if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-		return val.slice(1, -1);
+		if (val.startsWith('"')) {
+			try { return JSON.parse(val); } catch {}
+		}
+		return val.slice(1, -1).replace(/''/g, "'");
 	}
 	return val;
 }
@@ -2874,11 +2898,11 @@ export function parseYaml(yamlStr) {
 					}
 					const obj = {};
 					if (vRaw) {
-						obj[k] = parseYamlValue(vRaw);
+						setConfigValue(obj, k, parseYamlValue(vRaw));
 					} else if (cursor < lines.length && lines[cursor].indent > listIndent) {
-						obj[k] = parseBlock(lines[cursor].indent);
+						setConfigValue(obj, k, parseBlock(lines[cursor].indent));
 					} else {
-						obj[k] = null;
+						setConfigValue(obj, k, null);
 					}
 
 					while (cursor < lines.length && lines[cursor].indent > listIndent && !lines[cursor].text.startsWith('- ')) {
@@ -2890,11 +2914,11 @@ export function parseYaml(yamlStr) {
 							nk = nk.slice(1, -1);
 						}
 						if (nvRaw) {
-							obj[nk] = parseYamlValue(nvRaw);
+							setConfigValue(obj, nk, parseYamlValue(nvRaw));
 						} else if (cursor < lines.length && lines[cursor].indent > nextLine.indent) {
-							obj[nk] = parseBlock(lines[cursor].indent);
+							setConfigValue(obj, nk, parseBlock(lines[cursor].indent));
 						} else {
-							obj[nk] = null;
+							setConfigValue(obj, nk, null);
 						}
 					}
 					list.push(obj);
@@ -2919,12 +2943,12 @@ export function parseYaml(yamlStr) {
 			}
 
 			if (valStr) {
-				map[key] = parseYamlValue(valStr);
+				setConfigValue(map, key, parseYamlValue(valStr));
 			} else {
 				if (cursor < lines.length && lines[cursor].indent > mapIndent) {
-					map[key] = parseBlock(lines[cursor].indent);
+					setConfigValue(map, key, parseBlock(lines[cursor].indent));
 				} else {
-					map[key] = null;
+					setConfigValue(map, key, null);
 				}
 			}
 		}
@@ -2938,18 +2962,27 @@ function isObject(val) {
 	return val !== null && typeof val === 'object' && !Array.isArray(val);
 }
 
+function isSafeConfigKey(key) {
+	return !['__proto__', 'constructor', 'prototype'].includes(key.trim().replace(/^\+|[!+]$/g, '').trim());
+}
+
+function setConfigValue(target, key, value) {
+	if (isSafeConfigKey(key)) target[key] = value;
+}
+
 export function deepMerge(target, other, isOverride = true) {
 	if (!target || !isObject(target)) target = {};
 	if (!other || !isObject(other)) return target;
 
-	for (const key in other) {
+	for (const key of Object.keys(other)) {
+		if (!isSafeConfigKey(key)) continue;
 		if (isObject(other[key])) {
 			if (key.endsWith('!')) {
 				const k = key.slice(0, -1).trim();
 				target[k] = other[key];
 			} else {
 				const k = key.trim();
-				if (!target[k] || !isObject(target[k])) target[k] = {};
+				if (!Object.hasOwn(target, k) || !isObject(target[k])) target[k] = {};
 				deepMerge(target[k], other[key], isOverride);
 			}
 		} else if (Array.isArray(other[key])) {
@@ -3174,16 +3207,10 @@ export async function loadOverrideConfig(source, ghProxy = 'worker') {
 		const candidates = getFailoverUrls(cleanSource, ghProxy && ghProxy.startsWith('http') ? ghProxy : '');
 		for (const cand of candidates) {
 			try {
-				const controller = new AbortController();
-				const timeout = setTimeout(() => controller.abort(), 3500);
-				const res = await fetch(cand, { signal: controller.signal, headers: getRequestHeadersForUrl(cand) });
-				clearTimeout(timeout);
-				if (res.ok) {
-					const text = await res.text();
-					if (text && text.trim().length > 0) {
-						setCacheWithLimit(overrideConfigCache, cleanSource, { text, time: now }, MAX_CACHE_ENTRIES);
-						return text;
-					}
+				const text = await fetchTextWithTimeout(cand, 3500);
+				if (text && text.trim().length > 0) {
+					setCacheWithLimit(overrideConfigCache, cleanSource, { text, time: now }, MAX_CACHE_ENTRIES);
+					return text;
 				}
 			} catch (e) {
 				console.warn(`Fetch override candidate ${cand} failed:`, e.message);
@@ -3475,7 +3502,7 @@ async function 迁移地址列表(env, txt = 'LINK.txt') {
 	try {
 		const 旧数据 = await env.KV.get(`/${txt}`);
 		const 新数据 = await env.KV.get(txt);
-		if (旧数据 && !新数据) {
+		if (旧数据 && (新数据 === null || 新数据 === undefined)) {
 			await env.KV.put(txt, 旧数据);
 			await env.KV.delete(`/${txt}`);
 			return true;
@@ -3488,6 +3515,15 @@ async function 迁移地址列表(env, txt = 'LINK.txt') {
 // 9. KV 网页管理界面
 // ==========================================
 
+function escapeHtml(value) {
+	const replacements = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+	return String(value ?? '').replace(/[&<>"']/g, character => replacements[character]);
+}
+
+function serializeForScript(value) {
+	return JSON.stringify(value).replace(/[<>&\u2028\u2029]/g, character => '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0'));
+}
+
 async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubConfig, currentGhProxy = 'worker', currentOverride = '', currentToken = '', subName = '') {
 	const url = new URL(request.url);
 	const mytoken = currentToken || env.TOKEN || '';
@@ -3497,15 +3533,18 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 		if (!env.KV) return new Response("未绑定 KV 命名空间", { status: 400 });
 		try {
 			const body = await request.text();
-			if (body.startsWith('{')) {
-				try {
-					const data = JSON.parse(body);
-					if (data.link !== undefined) await env.KV.put(txt, data.link);
-					if (data.subConfig !== undefined) await env.KV.put('CONFIG.txt', data.subConfig.trim());
-					if (data.ghProxy !== undefined) await env.KV.put('GHPROXY.txt', data.ghProxy.trim());
-					if (data.override !== undefined) await env.KV.put('OVERRIDE.txt', data.override.trim());
-					return new Response("保存成功");
-				} catch {}
+			if (request.headers.get('Content-Type')?.toLowerCase().includes('application/json') || body.trimStart().startsWith('{')) {
+				let data;
+				try { data = JSON.parse(body); }
+				catch { return new Response('配置 JSON 格式无效', { status: 400 }); }
+				const fields = [['link', txt], ['subConfig', 'CONFIG.txt'], ['ghProxy', 'GHPROXY.txt'], ['override', 'OVERRIDE.txt']];
+				if (!isObject(data) || fields.some(([key]) => Object.hasOwn(data, key) && typeof data[key] !== 'string')) {
+					return new Response('配置字段必须是字符串', { status: 400 });
+				}
+				for (const [key, storageKey] of fields) {
+					if (Object.hasOwn(data, key)) await env.KV.put(storageKey, key === 'link' ? data[key] : data[key].trim());
+				}
+				return new Response('保存成功', { headers: { 'Cache-Control': 'no-store' } });
 			}
 			await env.KV.put(txt, body);
 			return new Response("保存成功");
@@ -3523,21 +3562,59 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 		}
 	}
 
-	const adminAutoUrl = `https://${url.hostname}/${mytoken}`;
-	const adminClashUrl = `https://${url.hostname}/${mytoken}?clash`;
-	const adminB64Url = `https://${url.hostname}/${mytoken}?b64`;
+	const adminAutoUrl = `${url.origin}/${encodeURIComponent(mytoken)}`;
+	const adminClashUrl = adminAutoUrl + '?clash';
+	const adminB64Url = adminAutoUrl + '?b64';
 	const adminClashImport = `clash://install-config?url=${encodeURIComponent(adminClashUrl)}`;
 
 	const guestTokenVal = guest || 'sub';
-	const guestAutoUrl = `https://${url.hostname}/${guestTokenVal}`;
-	const guestClashUrl = `https://${url.hostname}/${guestTokenVal}?clash`;
-	const guestB64Url = `https://${url.hostname}/${guestTokenVal}?b64`;
+	const guestAutoUrl = `${url.origin}/${encodeURIComponent(guestTokenVal)}`;
+	const guestClashUrl = guestAutoUrl + '?clash';
+	const guestB64Url = guestAutoUrl + '?b64';
 	const guestClashImport = `clash://install-config?url=${encodeURIComponent(guestClashUrl)}`;
+
+	const pageIconPaths = {
+		brand: '<rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><path d="M14 17.5h7m-3.5-3.5v7"/>',
+		link: '<path d="m10 13 4-4m-6 7H7a5 5 0 0 1 0-10h3m4 0h3a5 5 0 0 1 0 10h-3" transform="rotate(-35 12 12)"/>',
+		globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a17 17 0 0 1 0 18 17 17 0 0 1 0-18Z"/>',
+		route: '<path d="M5 6h9a4 4 0 0 1 0 8H9a4 4 0 0 0 0 8m8-19 3 3-3 3"/><circle cx="5" cy="6" r="2"/><path d="M6 19h12"/>',
+		code: '<path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-14-2 18"/>',
+		copy: '<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>',
+		qr: '<path d="M3 3h6v6H3zm12 0h6v6h-6zM3 15h6v6H3zm12 0h2v2h-2zm6 0v3h-3v3h-3m6 0h.01M12 3v1m0 5v3H3m9 5v4m6-9h3"/>',
+		download: '<path d="M12 3v12m-4-4 4 4 4-4M5 16v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/>',
+		settings: '<path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2" fill="currentColor" stroke="none"/><circle cx="16" cy="12" r="2" fill="currentColor" stroke="none"/><circle cx="10" cy="18" r="2" fill="currentColor" stroke="none"/>',
+		layers: '<path d="m12 3 10 5-10 5L2 8l10-5Zm-9 9 9 5 9-5M3 17l9 5 9-5"/>',
+		bolt: '<path d="m13 2-9 12h7l-1 8 10-12h-7l1-8Z"/>',
+		nodes: '<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01M11 6.5h6m-6 11h6"/>',
+		plus: '<path d="M12 5v14M5 12h14"/>',
+		tidy: '<path d="m15 4 5 5M4 20l3-8L17 2l5 5L12 17l-8 3Zm3-8 5 5M3 4h4M5 2v4"/>',
+		trash: '<path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/>',
+		file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6Zm0 0v6h6M8 13h8m-8 4h5"/>',
+		save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12l4 4v12a2 2 0 0 1-2 2Z"/><path d="M7 3v6h10V3M7 21v-8h10v8"/>',
+		arrow: '<path d="M5 12h14m-5-5 5 5-5 5"/>',
+		lock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/>',
+		shield: '<path d="m12 2 9 4v6c0 5-9 10-9 10S3 17 3 12V6l9-4Z"/><path d="m8 12 3 3 5-6"/>'
+	};
+	const pageIcon = name => '<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + pageIconPaths[name] + '</svg>';
+	const subscriptionCard = (title, description, link, icon, tag, importUrl = '') => `
+		<div class="link-row${importUrl ? ' link-row-featured' : ''}">
+			<div class="link-info"><span class="subscription-icon">${pageIcon(icon)}</span><span class="subscription-tag">${tag}</span></div>
+			<h3 class="subscription-title">${escapeHtml(title)}</h3>
+			<p class="subscription-desc">${escapeHtml(description)}</p>
+			<div class="link-input-group">
+				<div class="link-text" title="${escapeHtml(link)}">${escapeHtml(link)}</div>
+				<div class="btn-group">
+					<button class="btn btn-primary" type="button" onclick="${escapeHtml('copyText(' + serializeForScript(link) + ')')}">${pageIcon('copy')}复制链接</button>
+					${importUrl ? '<a class="btn" href="' + escapeHtml(importUrl) + '" title="一键导入到本地 Clash 客户端">' + pageIcon('download') + '一键导入</a>' : ''}
+					<button class="btn btn-icon" type="button" onclick="${escapeHtml('showQr(' + serializeForScript(title) + ', ' + serializeForScript(link) + ')')}" aria-label="${escapeHtml(title)}二维码" title="显示二维码">${pageIcon('qr')}</button>
+				</div>
+			</div>
+		</div>`;
 
 	const html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-	<title>${FileName} 汇聚订阅管理</title>
+	<title>${escapeHtml(FileName)} 汇聚订阅管理</title>
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
 	<style>
@@ -4018,6 +4095,114 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 		.modal-close:hover {
 			background: var(--border);
 		}
+		body:has(.masque-import-dialog[open]) { overflow: hidden; }
+		.masque-import-dialog {
+			width: min(1080px, calc(100vw - 40px));
+			max-width: none;
+			max-height: calc(100dvh - 40px);
+			padding: 0;
+			border: 1px solid var(--border);
+			border-radius: 20px;
+			background: var(--card-bg);
+			color: var(--text-main);
+			box-shadow: 0 24px 80px #0f172a33;
+			overflow: hidden;
+		}
+		.masque-import-dialog::backdrop { background: #0f172a70; backdrop-filter: blur(6px); }
+		.masque-import-dialog [hidden] { display: none !important; }
+		.masque-import-inner { display: flex; flex-direction: column; max-height: calc(100dvh - 42px); }
+		.masque-dialog-header { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 16px; padding: 22px 26px; border-bottom: 1px solid var(--border); }
+		.masque-title-group { display: flex; align-items: center; gap: 13px; min-width: 0; }
+		.masque-title-icon { display: grid; place-items: center; flex: 0 0 42px; height: 42px; color: #059669; background: #ecfdf5; border: 1px solid #d1fae5; border-radius: 13px; }
+		.masque-title-icon svg { width: 23px; height: 23px; }
+		.masque-dialog-header h3 { margin: 0; font-size: 20px; letter-spacing: -.4px; }
+		.masque-dialog-header .form-desc { margin: 5px 0 0; }
+		.masque-header-actions { display: flex; align-items: center; gap: 16px; flex: 0 0 auto; }
+		.masque-client-badge { color: #047857; background: #ecfdf5; border: 1px solid #d1fae5; border-radius: 7px; padding: 4px 8px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+		.masque-icon-close { width: 32px; height: 32px; border: 0; border-radius: 8px; background: transparent; color: var(--text-muted); cursor: pointer; font-size: 23px; }
+		.masque-icon-close:hover { color: var(--text-main); background: var(--input-bg); }
+		.masque-workspace { display: grid; flex: 1 1 auto; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); min-height: 0; overflow: hidden; }
+		.masque-settings { min-width: 0; padding: 22px 26px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #cbd5e1 transparent; }
+		.masque-file-row { display: flex; align-items: center; gap: 13px; flex-wrap: wrap; padding: 13px; border: 1px dashed #94c6b6; border-radius: 11px; background: #f5fcf9; }
+		.masque-file-row .btn { flex: 0 0 auto; border-color: #bbdfd1; background: #fff; color: #047857; font-size: 12px; padding: 8px 11px; box-shadow: 0 1px 2px #0f172a05; }
+		.masque-file-meta { display: grid; min-width: 0; gap: 3px; flex: 1; }
+		.masque-file-name { color: var(--text-main); font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+		.masque-file-types { color: var(--text-muted); font-size: 11px; }
+		.masque-import-dialog .form-desc { font-size: 12px; line-height: 1.6; }
+		.masque-import-status { margin: 9px 0 20px; color: var(--text-muted); font-size: 11px; line-height: 1.65; overflow-wrap: anywhere; }
+		.masque-section-heading { display: flex; align-items: center; gap: 9px; margin: 19px 0 11px; font-size: 13px; font-weight: 650; }
+		.masque-section-heading:first-child { margin-top: 0; }
+		.masque-section-number { display: grid; place-items: center; width: 20px; height: 20px; color: #059669; background: #e9f8f0; border-radius: 6px; font: 600 11px/1 ui-monospace, Consolas, monospace; }
+		.masque-section-divider { grid-column: 1 / -1; padding-top: 4px; margin: 3px 0 0; border-top: 1px solid var(--border); }
+		.masque-import-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px 14px; margin: 0 0 18px; }
+		.masque-import-fields .form-group { margin: 0; }
+		.masque-import-fields .form-label { color: #475569; font-size: 12px; font-weight: 500; margin-bottom: 6px; }
+		.masque-import-fields .input-text, .masque-import-fields .input-select { min-height: 38px; padding: 8px 10px; border-radius: 8px; background-color: #fff; font-size: 12px; }
+		.masque-import-fields .input-text:disabled { background: #f1f5f9; color: #94a3b8; }
+		.masque-option-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+		.masque-option-heading .form-label { margin: 0; }
+		.masque-include-toggle { display: inline-flex; align-items: center; gap: 5px; color: var(--text-muted); font-size: 10px; cursor: pointer; }
+		.masque-import-dialog input[type=checkbox] { width: 14px; height: 14px; margin: 0; accent-color: #059669; cursor: pointer; }
+		.masque-check-row { display: flex; align-items: center; gap: 7px; min-height: 38px; color: #475569; font-size: 11px; }
+		.masque-field-help { grid-column: 1 / -1; margin: -4px 0 0; color: var(--text-muted); font-size: 11px; line-height: 1.6; }
+		.masque-field-help a { color: #059669; text-underline-offset: 3px; }
+		.masque-advanced { margin: 2px 0 0; border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+		.masque-import-dialog summary { cursor: pointer; color: #475569; font-size: 12px; font-weight: 600; }
+		.masque-advanced .masque-import-fields { margin: 16px 0 2px; }
+		.masque-preview-panel { display: flex; flex-direction: column; gap: 16px; min-width: 0; padding: 22px; border-left: 1px solid var(--border); background: #f8fafc; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+		.masque-preview-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+		.masque-preview-heading h4 { margin: 0; font-size: 13px; }
+		.masque-preview-heading span { font-size: 10px; color: #059669; background: #e9f8f0; padding: 3px 7px; border-radius: 5px; }
+		.masque-preview-panel .form-desc { margin: 7px 0 0; font-size: 11px; }
+		.masque-source-card { border: 1px solid var(--border); border-radius: 10px; background: #fff; padding: 12px; }
+		.masque-import-source { max-height: 174px; overflow: auto; margin: 10px 0 0; padding: 12px; border: 1px solid #e7ecf1; border-radius: 7px; background: #f8fafc; color: #64748b; white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.7 ui-monospace, SFMono-Regular, Consolas, monospace; scrollbar-width: thin; }
+		.masque-link-card { min-width: 0; }
+		.masque-link-card .form-label { display: flex; align-items: center; gap: 7px; margin-bottom: 10px; font-size: 12px; font-weight: 600; }
+		.masque-code-dot { width: 6px; height: 6px; border-radius: 50%; background: #10b981; }
+		.masque-link-preview { display: block; width: 100%; min-height: 190px; padding: 14px; resize: vertical; border: 1px solid #1e3049; border-radius: 10px; background: #122137; color: #c7e8df; white-space: pre-wrap; word-break: break-all; overflow-wrap: anywhere; font: 11px/1.8 ui-monospace, SFMono-Regular, Consolas, monospace; scrollbar-width: thin; }
+		.masque-link-preview::placeholder { color: #7e90a7; }
+		.masque-link-preview:focus { border-color: #34b78e; outline: 3px solid #10b98120; }
+		.masque-link-warning { margin: 9px 0 0; min-height: 2.8em; color: var(--text-muted); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+		.masque-link-warning.is-ready { color: #047857; }
+		.masque-link-warning.is-error { color: #dc2626; }
+		.masque-preview-note { padding: 11px 12px; border: 1px solid #e2e8f0; border-radius: 9px; color: #64748b; background: #fff; font-size: 11px; line-height: 1.7; }
+		.masque-preview-note strong { display: block; color: #475569; font-weight: 500; }
+		.masque-dialog-footer { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 16px; padding: 15px 26px; border-top: 1px solid var(--border); background: #fff; }
+		.masque-footer-note { margin: 0; color: var(--text-muted); font-size: 11px; line-height: 1.65; }
+		.masque-footer-note strong { display: block; color: #475569; font-weight: 500; }
+		.masque-dialog-actions { display: flex; justify-content: flex-end; gap: 9px; flex-wrap: wrap; }
+		.masque-dialog-actions .btn { min-height: 38px; border-radius: 8px; font-size: 12px; padding: 8px 13px; }
+		.masque-dialog-actions .save-btn { min-height: 38px; border-radius: 8px; padding: 8px 16px; font-size: 12px; box-shadow: 0 3px 8px #0596691a; }
+		.masque-dialog-actions .btn:disabled { opacity: .45; cursor: not-allowed; }
+		.masque-empty-state { display: none; min-height: 230px; place-content: center; text-align: center; color: var(--text-muted); }
+		#masqueImportControls[hidden] + .masque-empty-state { display: grid; }
+		.masque-empty-state strong { color: #475569; font-size: 13px; font-weight: 500; }
+		.masque-empty-state p { max-width: 250px; font-size: 12px; line-height: 1.7; }
+		.masque-import-dialog :is(button, summary, input[type=checkbox]):focus-visible { outline: 3px solid #10b98150; outline-offset: 3px; }
+		@media (max-width: 760px) {
+			.masque-import-dialog { width: calc(100vw - 20px); max-height: calc(100dvh - 20px); border-radius: 15px; }
+			.masque-import-inner { max-height: calc(100dvh - 22px); }
+			.masque-dialog-header { padding: 16px; }
+			.masque-dialog-header h3 { font-size: 17px; }
+			.masque-title-icon { flex-basis: 36px; height: 36px; border-radius: 10px; }
+			.masque-client-badge { display: none; }
+			.masque-dialog-header .form-desc { font-size: 11px; }
+			.masque-workspace { display: block; overflow: auto; overscroll-behavior: contain; }
+			.masque-settings { overflow: visible; padding: 17px 16px; }
+			.masque-preview-panel { overflow: visible; border-left: 0; border-top: 1px solid var(--border); padding: 18px 16px; gap: 14px; }
+			.masque-import-fields { gap: 12px; }
+			.masque-import-fields .input-text, .masque-import-fields .input-select { min-height: 42px; font-size: 16px; }
+			.masque-link-preview { min-height: 142px; resize: none; font-size: 12px; }
+			.masque-dialog-footer { padding: 12px 16px max(12px, env(safe-area-inset-bottom)); }
+			.masque-footer-note { display: none; }
+			.masque-dialog-actions { display: grid; width: 100%; grid-template-columns: auto 1fr 1.4fr; gap: 8px; }
+			.masque-dialog-actions .btn, .masque-dialog-actions .save-btn { min-height: 42px; padding: 8px; justify-content: center; white-space: nowrap; }
+		}
+		@media (max-width: 420px) {
+			.masque-import-fields { grid-template-columns: minmax(0, 1fr); }
+			.masque-import-status { margin-bottom: 16px; }
+			.masque-link-preview { min-height: 156px; }
+		}
 
 		/* Toast Notification */
 		.toast {
@@ -4114,6 +4299,214 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 			.save-btn { width: 100%; justify-content: center; }
 		}
 
+		/* Management workspace: keep all component overrides inside the dashboard. */
+		body:has(> .dashboard) { background: var(--bg); padding: 0 24px; }
+		.dashboard {
+			--primary: #059669; --primary-hover: #047857; --primary-light: #ecfdf5;
+			--accent: #059669; --accent-light: #ecfdf5; --border: #e5eaf0; --border-hover: #cbd5e1;
+			--surface-soft: #f8fafc; --text-main: #192b3a; --text-muted: #758393;
+			max-width: 1200px; padding-bottom: 112px;
+		}
+		.dashboard [hidden] { display: none !important; }
+		.dashboard .ui-icon { width: 18px; height: 18px; flex: 0 0 auto; }
+		.dashboard :is(section, div)[id] { scroll-margin-top: 24px; }
+		.dashboard .dashboard-header { display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 24px; height: 83px; padding: 0; margin: 0 0 28px; background: transparent; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; box-shadow: none; }
+		.dashboard-brand { display: flex; align-items: center; gap: 11px; color: var(--text-main); text-decoration: none; font-size: 15px; font-weight: 700; letter-spacing: -.25px; }
+		.dashboard-brand > span:last-child { display: grid; gap: 1px; }
+		.dashboard-brand small { color: var(--text-muted); font-size: 10px; font-weight: 400; letter-spacing: .6px; }
+		.dashboard .logo-icon { width: 36px; height: 36px; flex: 0 0 36px; color: #059669; background: #e7f7ee; border: 1px solid #d4efdf; border-radius: 10px; box-shadow: none; }
+		.dashboard .logo-icon .ui-icon { width: 21px; height: 21px; }
+		.dashboard-nav { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+		.dashboard-nav a { padding: 8px 12px; color: var(--text-muted); font-size: 12px; font-weight: 500; text-decoration: none; border-radius: 7px; transition: background .15s, color .15s; }
+		.dashboard-nav a:hover { color: var(--primary); background: var(--primary-light); }
+		.dashboard-format { display: inline-flex; align-items: center; gap: 8px; color: var(--text-muted); font-size: 10px; border: 1px solid var(--border); background: var(--card-bg); padding: 5px 9px; border-radius: 6px; white-space: nowrap; }
+		.dashboard-format span { color: var(--border-hover); }
+		.dashboard-intro { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 25px; }
+		.dashboard-eyebrow { margin: 0 0 8px; color: var(--text-muted); font-size: 10px; letter-spacing: .6px; }
+		.dashboard h1 { font-size: 27px; font-weight: 700; letter-spacing: -.8px; line-height: 1.35; }
+		.dashboard .subtitle { margin: 8px 0 0; font-size: 12px; }
+		.dashboard .btn { min-height: 35px; border-radius: 7px; padding: 7px 11px; gap: 6px; font-size: 11px; font-weight: 500; }
+		.dashboard .btn .ui-icon { width: 14px; height: 14px; }
+		.dashboard .dashboard-shortcut { min-height: 36px; padding: 8px 13px; margin-top: 17px; color: #475569; }
+		.dashboard .dashboard-shortcut .ui-icon { width: 15px; height: 15px; margin-left: 12px; }
+		.dashboard .card { padding: 22px; border-radius: 13px; margin-bottom: 25px; box-shadow: 0 2px 3px #0f172a02; }
+		.dashboard .card:hover { border-color: var(--border); }
+		.dashboard .card-header { padding: 0; margin-bottom: 20px; border: 0; gap: 16px; flex-direction: row; align-items: center; }
+		.section-title-group { display: flex; align-items: center; min-width: 0; gap: 10px; }
+		.section-icon { display: grid; flex: 0 0 33px; place-items: center; height: 33px; border-radius: 9px; color: #64748b; background: var(--surface-soft); border: 1px solid var(--border); }
+		.section-icon .ui-icon { width: 17px; height: 17px; }
+		.dashboard .card-title { font-size: 14px; font-weight: 650; line-height: 1.4; }
+		.card-subtitle { margin: 3px 0 0; color: var(--text-muted); font-size: 10px; line-height: 1.5; }
+		.dashboard .tab-nav { display: flex; width: auto; padding: 3px; gap: 3px; margin: 0; background: var(--surface-soft); border: 1px solid var(--border); border-radius: 8px; flex: 0 0 auto; }
+		.dashboard .tab-btn { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; gap: 6px; min-height: 30px; padding: 5px 12px; font-size: 11px; text-align: center; border-radius: 5px; }
+		.dashboard .tab-btn .ui-icon { width: 13px; height: 13px; }
+		.dashboard .tab-btn.active { color: var(--primary); box-shadow: 0 1px 4px #0f172a0d; }
+		.dashboard .tab-panel:not([hidden]) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+		.dashboard .link-row { gap: 0; min-width: 0; padding: 17px; margin: 0; border-radius: 10px; background: var(--card-bg); }
+		.dashboard .link-row-featured { border-color: #b9e1cd; background: linear-gradient(180deg, #f6fcf8, var(--card-bg) 65%); }
+		.dashboard .link-info { flex-wrap: nowrap; align-items: center; margin-bottom: 12px; }
+		.subscription-icon { display: grid; place-items: center; width: 32px; height: 32px; color: #64748b; background: var(--surface-soft); border-radius: 8px; }
+		.link-row-featured .subscription-icon { color: var(--primary); background: var(--accent-light); }
+		.subscription-tag { color: var(--text-muted); font-size: 9px; padding: 3px 7px; border: 1px solid var(--border); border-radius: 5px; white-space: nowrap; }
+		.link-row-featured .subscription-tag { color: var(--primary); border-color: #d1eadd; background: var(--accent-light); }
+		.subscription-title { margin: 0; font-size: 14px; font-weight: 650; letter-spacing: -.1px; }
+		.subscription-desc { margin: 5px 0 14px; color: var(--text-muted); font-size: 10px; line-height: 1.6; }
+		.dashboard .link-input-group { align-items: stretch; flex-direction: column; gap: 11px; }
+		.dashboard .link-text { width: 100%; flex: auto; padding: 8px 9px; min-height: 33px; background: var(--surface-soft); border-radius: 6px; font-size: 10px; color: #64748b; white-space: nowrap; user-select: all; }
+		.dashboard .link-input-group .btn-group { display: flex; width: 100%; flex-wrap: nowrap; gap: 7px; }
+		.dashboard .link-input-group .btn-group .btn { flex: 1 1 auto; min-height: 32px; justify-content: center; white-space: nowrap; font-size: 10px; padding: 6px 8px; }
+		.dashboard .link-input-group .btn-group .btn-primary { color: #475569; background: var(--card-bg); border-color: var(--border); }
+		.dashboard .link-input-group .btn-group .btn-primary:hover { color: var(--primary); border-color: #9dccb7; background: var(--primary-light); }
+		.dashboard .link-input-group .btn-group .btn-icon { flex: 0 0 33px; width: 33px; padding: 6px; }
+		.dashboard-section-heading { display: flex; align-items: baseline; gap: 12px; margin: 27px 0 12px; }
+		.dashboard-section-heading h2 { margin: 0; color: #475569; font-size: 13px; font-weight: 600; }
+		.dashboard-section-heading p { margin: 0; color: var(--text-muted); font-size: 10px; }
+		.dashboard .config-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 25px; }
+		.dashboard .config-card { display: flex; flex-direction: column; min-width: 0; margin: 0; padding: 20px; }
+		.dashboard .config-card .card-header { align-items: flex-start; margin-bottom: 22px; }
+		.dashboard .config-card .card-title { font-size: 13px; }
+		.config-step { margin-top: 3px; color: #bac4ce; font: 10px/1.5 var(--font-mono); }
+		.dashboard .form-label { color: #526172; font-weight: 500; font-size: 11px; margin-bottom: 7px; }
+		.dashboard .form-group { margin-bottom: 15px; }
+		.dashboard .input-text, .dashboard .input-select { min-height: 37px; padding: 8px 10px; font-size: 11px; border-radius: 7px; background-color: var(--card-bg); }
+		.dashboard .input-text::placeholder { color: #a1aab6; }
+		.dashboard .config-description { margin: auto 0 0; padding-top: 14px; border-top: 1px solid var(--border); color: var(--text-muted); font-size: 10px; line-height: 1.8; }
+		.dashboard .relay-status { display: flex; align-items: center; min-height: 37px; margin: 18px 0 15px; }
+		.dashboard .relay-status .badge { font-size: 10px; font-weight: 400; padding: 4px 8px; border-radius: 5px; }
+		.dashboard .nodes-card { margin-bottom: 0; }
+		.dashboard .nodes-card .card-header { flex-wrap: wrap; }
+		.dashboard .node-toolbar { flex-wrap: wrap; gap: 7px; width: auto; }
+		.dashboard .node-toolbar .btn { flex: 0 0 auto; min-height: 34px; }
+		.dashboard .btn-import { border-color: #b9dfce; color: var(--primary); background: var(--primary-light); }
+		.dashboard .btn-danger { color: var(--text-muted); }
+		.dashboard .btn-danger:hover { color: #dc2626; border-color: #fecaca; background: #fff5f5; }
+		.editor-shell { overflow: hidden; border: 1px solid var(--border); border-radius: 9px; }
+		.dashboard .editor-header { margin: 0; padding: 10px 13px; border-bottom: 1px solid var(--border); background: var(--surface-soft); gap: 10px; }
+		.editor-file { display: inline-flex; align-items: center; gap: 7px; color: #526172; font: 11px var(--font-mono); }
+		.dashboard .editor-file .ui-icon { width: 13px; height: 13px; color: var(--text-muted); }
+		.dashboard .editor-stats { gap: 14px; font-size: 10px; }
+		.dashboard .editor-textarea { display: block; min-height: 220px; padding: 15px; border: 0; border-radius: 0; background: var(--card-bg); color: #475569; font-size: 12px; line-height: 1.9; box-shadow: none; }
+		.dashboard .editor-textarea:focus { box-shadow: inset 0 0 0 2px #05966950; }
+		.dashboard .editor-textarea::placeholder { color: #a1aab6; }
+		.editor-caption { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 7px 15px; margin: 11px 0 15px; font-size: 9px; color: var(--text-muted); }
+		.editor-protocols { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; font-family: var(--font-mono); }
+		.editor-protocols > span { color: #cbd5e1; }
+		.node-help { margin: 0; padding-top: 12px; border-top: 1px solid var(--border); color: var(--text-muted); font-size: 11px; }
+		.node-help summary { cursor: pointer; width: fit-content; }
+		.node-help-content { padding: 5px 0 0; font-size: 11px; line-height: 1.8; }
+		.node-help-content p { margin: 10px 0 0; }
+		.node-help-content strong { display: block; color: #526172; font-weight: 500; }
+		.node-help-content code { display: block; margin: 5px 0; padding: 8px 10px; background: var(--surface-soft); border: 1px solid var(--border); border-radius: 6px; overflow-wrap: anywhere; font: 11px/1.7 var(--font-mono); }
+		.node-help-content code:only-child { display: inline; }
+		.dashboard .action-bar { position: fixed; z-index: 20; left: 50%; bottom: 17px; transform: translateX(-50%); width: min(1200px, calc(100% - 48px)); display: flex; flex-direction: row; align-items: center; justify-content: space-between; flex-wrap: nowrap; gap: 16px; margin: 0; padding: 13px 20px; border: 1px solid var(--border); border-radius: 11px; background: var(--card-bg); box-shadow: 0 6px 24px #0f172a0d; }
+		.save-summary { display: grid; gap: 2px; min-width: 0; }
+		.dashboard .save-status { color: #526172; min-height: 0; font-size: 11px; }
+		.dashboard .save-status.is-dirty { color: var(--status-warning); }
+		.dashboard .save-status.is-success { color: var(--status-success); }
+		.dashboard .save-status.is-error { color: var(--status-error); }
+		.save-hint { color: var(--text-muted); font-size: 10px; }
+		.dashboard .save-btn { min-height: 38px; width: auto; flex: 0 0 auto; justify-content: center; padding: 9px 17px; border-radius: 7px; background: #059669; font-size: 12px; gap: 8px; box-shadow: 0 2px 4px #05966914; }
+		.dashboard .save-btn .ui-icon { width: 15px; height: 15px; }
+		.dashboard .save-btn:hover { background: #047857; transform: none; opacity: 1; }
+		.dashboard-footer { display: flex; align-items: center; justify-content: space-between; padding: 19px 2px 0; color: #9aa6b3; font-size: 10px; }
+		body:has(> .dashboard):not(:has(dialog[open])) > .toast { bottom: calc(102px + env(safe-area-inset-bottom, 0px)); }
+		.dashboard :is(a, summary):focus-visible { outline: 3px solid #05966960; outline-offset: 4px; border-radius: 5px; }
+		.dashboard .card-title { font-size: 15px; }
+		.dashboard .card-subtitle { font-size: 11px; }
+		.dashboard .subtitle { font-size: 13px; }
+		.dashboard .tab-btn { font-size: 12px; }
+		.dashboard .subscription-title { font-size: 15px; }
+		.dashboard .subscription-desc { font-size: 12px; }
+		.dashboard .subscription-tag { font-size: 10px; }
+		.dashboard .link-text { font-size: 11px; }
+		.dashboard .link-input-group .btn-group .btn { font-size: 11px; }
+		.dashboard .config-card .card-title { font-size: 14px; }
+		.dashboard .form-label, .dashboard .input-text, .dashboard .input-select { font-size: 12px; }
+		.dashboard .config-description, .dashboard-section-heading p { font-size: 11px; }
+		.dashboard .editor-stats { font-size: 11px; }
+		.dashboard .save-status { font-size: 12px; }
+		.dashboard .save-hint { font-size: 11px; }
+		@media (max-width: 1000px) {
+			.dashboard .config-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+			.dashboard .config-card:last-child { grid-column: 1 / -1; }
+			.dashboard .config-card:last-child .form-group { display: grid; grid-template-columns: 125px minmax(0, 1fr); align-items: center; gap: 12px; }
+			.dashboard .config-card:last-child .form-label { margin: 0; }
+			.dashboard .config-card:last-child .config-description { padding-top: 12px; }
+			.dashboard .tab-panel:not([hidden]) { gap: 10px; }
+			.dashboard .link-row { padding: 13px; }
+			.dashboard .link-input-group .btn-group .btn .ui-icon { display: none; }
+			.dashboard .link-input-group .btn-group .btn-icon .ui-icon { display: block; }
+		}
+		@media (max-width: 760px) {
+			body:has(> .dashboard) { padding: 0 16px; }
+			.dashboard { padding-bottom: 110px; }
+			.dashboard .dashboard-header { height: 70px; margin-bottom: 23px; gap: 12px; }
+			.dashboard-brand { font-size: 13px; }
+			.dashboard-brand small { font-size: 9px; }
+			.dashboard-nav { gap: 2px; }
+			.dashboard-nav a { padding: 7px 8px; font-size: 11px; }
+			.dashboard-format { display: none; }
+			.dashboard-intro { margin-bottom: 21px; }
+			.dashboard h1 { font-size: 24px; }
+			.dashboard-eyebrow { font-size: 9px; }
+			.dashboard .subtitle { max-width: 250px; font-size: 11px; line-height: 1.7; }
+			.dashboard .dashboard-shortcut { display: none; }
+			.dashboard .card { padding: 17px; margin-bottom: 20px; }
+			.dashboard .card-header { gap: 10px; margin-bottom: 17px; }
+			.dashboard .tab-panel:not([hidden]) { grid-template-columns: 1fr; gap: 10px; }
+			.dashboard .link-row { display: grid; grid-template-columns: 1fr; padding: 15px; }
+			.dashboard .link-info { margin-bottom: 10px; }
+			.dashboard .link-text { font-size: 11px; min-height: 36px; }
+			.dashboard .subscription-desc { font-size: 11px; }
+			.dashboard .link-input-group .btn-group .btn { min-height: 38px; font-size: 11px; }
+			.dashboard .link-input-group .btn-group .btn .ui-icon { display: block; }
+			.dashboard .link-input-group .btn-group .btn-icon { flex-basis: 39px; width: 39px; }
+			.dashboard .config-grid { grid-template-columns: 1fr; gap: 12px; margin-bottom: 20px; }
+			.dashboard .config-card { margin-bottom: 0; padding: 18px; }
+			.dashboard .config-card:last-child { grid-column: auto; }
+			.dashboard .config-card:last-child .form-group { display: block; }
+			.dashboard .config-card:last-child .form-label { margin-bottom: 7px; }
+			.dashboard-section-heading { display: block; margin: 23px 0 11px; }
+			.dashboard-section-heading p { margin-top: 4px; }
+			.dashboard .form-label { font-size: 12px; }
+			.dashboard .input-text, .dashboard .input-select { min-height: 43px; font-size: 16px; }
+			.dashboard .config-description { font-size: 11px; }
+			.dashboard .node-toolbar { display: flex; width: 100%; gap: 7px; }
+			.dashboard .node-toolbar .btn { flex: 1 1 auto; min-height: 39px; padding: 8px; font-size: 11px; }
+			.dashboard .node-toolbar .btn .ui-icon { width: 13px; height: 13px; }
+			.dashboard .editor-header { padding: 10px; }
+			.dashboard .editor-stats { flex-wrap: wrap; gap: 5px 10px; font-size: 9px; }
+			.dashboard .editor-textarea { min-height: 260px; padding: 12px; font-size: 12px; }
+			.editor-caption { font-size: 9px; line-height: 1.65; }
+			.dashboard .nodes-card { margin-bottom: 0; }
+			.dashboard .action-bar { width: 100%; left: 0; bottom: 0; transform: none; padding: 12px 16px max(12px, env(safe-area-inset-bottom)); border-radius: 0; border-left: 0; border-right: 0; border-bottom: 0; gap: 10px; }
+			.dashboard .save-status { font-size: 10px; }
+			.save-hint { font-size: 9px; }
+			.dashboard .save-btn { min-height: 42px; padding: 9px 13px; font-size: 11px; }
+			.dashboard-footer { font-size: 9px; gap: 12px; }
+		}
+		@media (max-width: 420px) {
+			.dashboard-nav a { padding: 7px 5px; font-size: 10px; }
+			.dashboard .logo-icon { width: 32px; height: 32px; flex-basis: 32px; border-radius: 8px; }
+			.dashboard-brand { gap: 8px; font-size: 12px; }
+			.dashboard .tab-btn { padding: 5px 9px; font-size: 10px; }
+			.dashboard .tab-btn .ui-icon { display: none; }
+			.dashboard .subscriptions-card > .card-header { flex-wrap: wrap; }
+			.dashboard .node-toolbar .btn { font-size: 10px; gap: 4px; }
+			.dashboard .node-toolbar .btn .ui-icon { display: none; }
+		}
+		@media (prefers-color-scheme: dark) {
+			.dashboard { --primary: #34d399; --primary-hover: #6ee7b7; --primary-light: #12332c; --accent: #34d399; --accent-light: #12332c; --border: #273343; --border-hover: #475569; --surface-soft: #162131; --text-main: #e2e8f0; --text-muted: #8d9aab; }
+			.dashboard .logo-icon { background: #12332c; border-color: #1c4b3a; color: #34d399; }
+			.dashboard .link-row-featured { background: var(--card-bg); border-color: #23503e; }
+			.dashboard :is(.dashboard-shortcut, .dashboard-section-heading h2, .editor-file, .save-status, .form-label, .editor-textarea, .node-help-content strong) { color: #bcc9d9; }
+			.dashboard .link-input-group .btn-group .btn-primary { color: #bcc9d9; }
+			.dashboard .link-text { color: #94a3b8; }
+			.dashboard .btn-import, .dashboard .link-row-featured .subscription-tag { border-color: #23503e; }
+			.dashboard .btn-danger:hover { color: #fca5a5; background: #391e29; border-color: #7f1d1d; }
+			.dashboard .save-btn { color: #fff; }
+		}
+
 		@media (prefers-reduced-motion: reduce) {
 			*, *::before, *::after {
 				animation-duration: 0.01ms !important;
@@ -4126,230 +4519,259 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 </head>
 <body>
 
-<div class="app-container">
-	<!-- Header Section -->
-	<header class="header-card">
-		<div class="header-title-row">
-			<div class="title-group">
-				<div class="logo-icon">⚡</div>
-				<div>
-					<h1>${FileName} 汇聚订阅中心</h1>
-					<p class="subtitle">原生内置多协议转换 · 零外部后端依赖 · 毫秒级生成</p>
-				</div>
-			</div>
-			<div class="header-badges">
-				<span class="badge badge-success">● 内置原生引擎</span>
-				<span class="badge badge-primary">Clash & Base64</span>
-			</div>
-		</div>
+<div class="app-container dashboard" id="top">
+	<header class="header-card dashboard-header">
+		<a class="dashboard-brand" href="#top" aria-label="返回页面顶部"><span class="logo-icon">${pageIcon('brand')}</span><span>${escapeHtml(FileName)}<small>订阅汇聚工作台</small></span></a>
+		<nav class="dashboard-nav" aria-label="页面导航"><a href="#subscriptions">订阅链接</a><a href="#settings">配置设置</a><a href="#nodes">节点管理</a></nav>
+		<span class="dashboard-format">Clash <span>·</span> Base64</span>
 	</header>
 
-	<!-- Subscriptions Card -->
-	<section class="card">
-		<div class="card-header">
-			<h2 class="card-title">🔗 快捷订阅链接</h2>
-		</div>
-
-		<!-- Tab Navigation -->
-		<div class="tab-nav" role="tablist" aria-label="订阅权限">
-			<button id="tab-admin-button" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-admin" tabindex="0" onclick="switchTab('admin', event)">🔑 管理员订阅</button>
-			<button id="tab-guest-button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-guest" tabindex="-1" onclick="switchTab('guest', event)">🛡️ 访客订阅</button>
-		</div>
-
-		<!-- Admin Subscriptions Panel -->
-		<div id="tab-admin" class="tab-panel" role="tabpanel" aria-labelledby="tab-admin-button">
-			<!-- Link 1: Auto Adaptive -->
-			<div class="link-row">
-				<div class="link-info">
-					<span class="link-name">🌐 智能自适应订阅 <small style="color:var(--text-muted);font-weight:normal;">(自动识别 Clash / v2rayN / Shadowrocket 等)</small></span>
-				</div>
-				<div class="link-input-group">
-					<div class="link-text">${adminAutoUrl}</div>
-					<div class="btn-group">
-						<button class="btn btn-primary" onclick="copyText('${adminAutoUrl}')">📋 复制</button>
-						<button class="btn" onclick="showQr('智能自适应订阅 (管理员)', '${adminAutoUrl}')">📱 二维码</button>
-					</div>
-				</div>
-			</div>
-
-			<!-- Link 2: Clash / Mihomo -->
-			<div class="link-row">
-				<div class="link-info">
-					<span class="link-name">🐱 Clash / Mihomo 配置订阅 <small style="color:var(--text-muted);font-weight:normal;">(?clash 强制 YAML 格式)</small></span>
-				</div>
-				<div class="link-input-group">
-					<div class="link-text">${adminClashUrl}</div>
-					<div class="btn-group">
-						<button class="btn btn-primary" onclick="copyText('${adminClashUrl}')">📋 复制</button>
-						<a class="btn" href="${adminClashImport}" title="一键导入到本地 Clash 客户端">⚡ 一键导入</a>
-						<button class="btn" onclick="showQr('Clash 订阅 (管理员)', '${adminClashUrl}')">📱 二维码</button>
-					</div>
-				</div>
-			</div>
-
-			<!-- Link 3: Base64 -->
-			<div class="link-row">
-				<div class="link-info">
-					<span class="link-name">📦 Base64 通用订阅 <small style="color:var(--text-muted);font-weight:normal;">(?b64 适用于 v2rayN / v2rayNG / NekoBox)</small></span>
-				</div>
-				<div class="link-input-group">
-					<div class="link-text">${adminB64Url}</div>
-					<div class="btn-group">
-						<button class="btn btn-primary" onclick="copyText('${adminB64Url}')">📋 复制</button>
-						<button class="btn" onclick="showQr('Base64 订阅 (管理员)', '${adminB64Url}')">📱 二维码</button>
-					</div>
-				</div>
-			</div>
-		</div>
-
-		<!-- Guest Subscriptions Panel -->
-		<div id="tab-guest" class="tab-panel" role="tabpanel" aria-labelledby="tab-guest-button" hidden>
-			<div class="link-row">
-				<div class="link-info">
-					<span class="link-name">🌐 访客自适应订阅 <small style="color:var(--text-muted);font-weight:normal;">(只读节点，不可查看或编辑管理后台)</small></span>
-				</div>
-				<div class="link-input-group">
-					<div class="link-text">${guestAutoUrl}</div>
-					<div class="btn-group">
-						<button class="btn btn-primary" onclick="copyText('${guestAutoUrl}')">📋 复制</button>
-						<button class="btn" onclick="showQr('访客自适应订阅', '${guestAutoUrl}')">📱 二维码</button>
-					</div>
-				</div>
-			</div>
-
-			<div class="link-row">
-				<div class="link-info">
-					<span class="link-name">🐱 访客 Clash / Mihomo 订阅</span>
-				</div>
-				<div class="link-input-group">
-					<div class="link-text">${guestClashUrl}</div>
-					<div class="btn-group">
-						<button class="btn btn-primary" onclick="copyText('${guestClashUrl}')">📋 复制</button>
-						<a class="btn" href="${guestClashImport}">⚡ 一键导入</a>
-						<button class="btn" onclick="showQr('访客 Clash 订阅', '${guestClashUrl}')">📱 二维码</button>
-					</div>
-				</div>
-			</div>
-
-			<div class="link-row">
-				<div class="link-info">
-					<span class="link-name">📦 访客 Base64 订阅</span>
-				</div>
-				<div class="link-input-group">
-					<div class="link-text">${guestB64Url}</div>
-					<div class="btn-group">
-						<button class="btn btn-primary" onclick="copyText('${guestB64Url}')">📋 复制</button>
-						<button class="btn" onclick="showQr('访客 Base64 订阅', '${guestB64Url}')">📱 二维码</button>
-					</div>
-				</div>
-			</div>
-		</div>
-	</section>
-
-	<div class="config-grid">
-	<!-- SUBCONFIG Section -->
-	<section class="card">
-		<div class="card-header">
-			<h2 class="card-title">⚙️ Clash 规则转换配置 (SUBCONFIG)</h2>
-		</div>
-		<div class="form-group">
-			<label class="form-label" for="subConfigInput">远程规则集 (.ini 配置文件链接)：</label>
-			<input type="text" id="subConfigInput" class="input-text" value="${currentSubConfig}" placeholder="请输入 .ini 规则配置链接" />
-			<div class="form-desc">支持自定义 ruleset 远程分流规则与 custom_proxy_group 策略组结构，生成 Clash 配置时将按此文件自动构建。</div>
-		</div>
-		<div class="form-group">
-			<label class="form-label">快速预设规则集：</label>
-			<select class="input-select" onchange="applyPreset(this.value)">
-				<option value="">-- 选择常用预设规则集 (或在上方手动输入) --</option>
-				<option value="https://raw.githubusercontent.com/xiaopowanyi/Base/refs/heads/main/my.ini">🌟 个人专属配置 (my.ini - 包含 OpenAI/油管/奈飞/测速/地区分流)</option>
-				<option value="https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/master/Clash/config/ACL4SSR_Online_Mini.ini">⚡ ACL4SSR 极简精简版 (Mini)</option>
-				<option value="https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/master/Clash/config/ACL4SSR_Online_MultiCountry.ini">🌍 ACL4SSR 多国家地区分组版 (MultiCountry)</option>
-				<option value="https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/master/Clash/config/ACL4SSR_Online_AdblockPlus.ini">🛡️ ACL4SSR 全网去广告净化增强版 (AdblockPlus)</option>
-			</select>
-		</div>
-	</section>
-
-	<!-- GHPROXY Acceleration Section -->
-	<section class="card">
-		<div class="card-header">
-			<h2 class="card-title">🚀 规则集加速与容灾中继 (GHPROXY)</h2>
-			<span class="badge badge-success" id="ghProxyBadge">● 多源容灾保护</span>
-		</div>
-		<div class="form-group">
-			<label class="form-label">加速策略模式：</label>
-			<select class="input-select" id="ghProxySelect" onchange="onGhProxySelectChange(this.value)">
-				<option value="worker">⚡ Worker 边缘中继与多源容灾池 (推荐，绝不断连，多源自动故障转移与边缘缓存)</option>
-				<option value="https://gh-proxy.com/">🌐 gh-proxy.com 公共镜像</option>
-				<option value="https://ghfast.top/">🌐 ghfast.top 备用镜像</option>
-				<option value="https://ghproxy.net/">🌐 ghproxy.net 传统镜像</option>
-				<option value="direct">🚫 直连 GitHub (无代理)</option>
-				<option value="custom">🛠️ 自定义镜像前缀...</option>
-			</select>
-			<div class="form-desc">彻底解决单一第三方镜像（如 ghproxy.net）宕机导致 Clash 规则集下载失败问题。推荐 Worker 边缘中继模式：由 Cloudflare 全球边缘节点直连 GitHub，自动尝试多源镜像容灾池并缓存 24 小时。</div>
-		</div>
-		<div class="form-group" id="customGhProxyGroup" style="display:none;">
-			<label class="form-label" for="ghProxyInput">自定义镜像/中继前缀：</label>
-			<input type="text" id="ghProxyInput" class="input-text" value="${currentGhProxy}" placeholder="例如: https://gh-proxy.com/" />
-		</div>
-	</section>
-
-	<!-- OVERRIDE Section -->
-	<section class="card config-card-wide">
-		<div class="card-header">
-			<h2 class="card-title">🧩 Clash YAML 覆写配置 (OVERRIDE)</h2>
-			<span class="badge badge-primary">● Clash Party 语义深度合并</span>
-		</div>
-		<div class="form-group">
-			<label class="form-label" for="overrideInput">覆写配置文件链接 (YAML) 或留空禁用：</label>
-			<input type="text" id="overrideInput" class="input-text" value="${currentOverride || ''}" placeholder="请输入 override.yaml 链接或留空禁用" />
-			<div class="form-desc">支持 Clash Party 标准覆写语义 (+rules 前置分流、rules+ 追加、! 强制覆盖、DNS/TUN 深度合并)。服务端自动合并下发，无需在多台客户端设备重复配置。</div>
-		</div>
-		<div class="form-group">
-			<label class="form-label">快速预设覆写配置：</label>
-			<select class="input-select" onchange="applyOverridePreset(this.value)">
-				<option value="">-- 选择常用覆写配置 (或在上方手动输入) --</option>
-				<option value="https://raw.githubusercontent.com/xiaopowanyi/Base/refs/heads/main/override.yaml">🌟 个人专属覆写 (增强 Fake-IP / 防 DNS 泄露 / TUN 栈模式 / +rules 自定义分流)</option>
-				<option value="none">🚫 不使用覆写 (禁用)</option>
-			</select>
-		</div>
-	</section>
+	<div class="dashboard-intro">
+		<div><p class="dashboard-eyebrow">控制台 / 订阅管理</p><h1>汇聚订阅中心</h1><p class="subtitle">管理节点、订阅和分流规则，在一处完成配置。</p></div>
+		<a class="btn dashboard-shortcut" href="#nodes">管理节点 ${pageIcon('arrow')}</a>
 	</div>
 
-	<!-- Content Management Card -->
-	<section class="card">
+	<section class="card subscriptions-card" id="subscriptions" aria-labelledby="subscriptionsTitle">
 		<div class="card-header">
-			<h2 class="card-title">📝 节点与机场订阅列表 (LINK.txt)</h2>
-			<div class="btn-group">
-				<button class="btn" id="masqueImportBtn" onclick="document.getElementById('masqueFileInput').click()">📥 导入 MASQUE 文件</button>
-				<button class="btn" onclick="formatDeduplicate()" title="去除重复行并整理">✨ 去重整理</button>
-				<button class="btn" onclick="clearEditor()" title="清空全部内容">🗑️ 清空</button>
+			<div class="section-title-group"><span class="section-icon">${pageIcon('link')}</span><div><h2 class="card-title" id="subscriptionsTitle">订阅链接</h2><p class="card-subtitle">选择适合客户端的订阅格式</p></div></div>
+			<div class="tab-nav" role="tablist" aria-label="订阅权限">
+				<button id="tab-admin-button" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-admin" tabindex="0" onclick="switchTab('admin', event)">${pageIcon('lock')}管理员</button>
+				<button id="tab-guest-button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-guest" tabindex="-1" onclick="switchTab('guest', event)">${pageIcon('shield')}访客</button>
 			</div>
 		</div>
-
-		<input type="file" id="masqueFileInput" accept=".json,.yaml,.yml,application/json,application/yaml,text/yaml" multiple hidden onchange="importMasqueFiles(this)" />
-		<p class="form-desc">导入 usque JSON 或 Clash YAML，自动提取 MASQUE 节点并追加链接。保存后仅加入 Clash / Mihomo 订阅，Base64 订阅不包含 MASQUE。</p>
-		<p class="form-desc" id="masqueImportStatus" role="status" aria-live="polite"></p>
-
-		<div class="editor-header">
-			<div class="editor-stats">
-				<span class="editor-stat-item" id="nodeCount">📦 节点/订阅: 0 行</span>
-				<span class="editor-stat-item" id="charCount">🔤 字符数: 0</span>
-			</div>
+		<div id="tab-admin" class="tab-panel" role="tabpanel" aria-labelledby="tab-admin-button">
+			${subscriptionCard('智能自适应订阅', '自动识别客户端，适合日常使用。', adminAutoUrl, 'globe', '自动识别')}
+			${subscriptionCard('Clash / Mihomo', '支持分流规则、覆写与 MASQUE 节点。', adminClashUrl, 'route', '完整配置', adminClashImport)}
+			${subscriptionCard('Base64 通用订阅', '适用于 v2rayN、v2rayNG 等客户端。', adminB64Url, 'code', '通用格式')}
 		</div>
-
-		<textarea class="editor-textarea" id="content" placeholder="每行填写一个自建节点链接 (vless://, vmess://, trojan://, ss://, hy2://, masque://) 或机场远程订阅链接 (支持 Base64 / Clash YAML / 明文链接)..." oninput="updateStats()">${content}</textarea>
-		<p style="margin:8px 0 0;color:var(--text-muted);font-size:13px;">MASQUE 节点格式：<code>masque://服务器:443?private-key=...&amp;public-key=...&amp;ip=172.16.0.2%2F32#名称</code>。参数值请使用 URL 编码，订阅选择 Clash / Mihomo 格式。</p>
-		<p style="margin:8px 0 0;color:var(--text-muted);font-size:13px;">Clash / Mihomo 链式中转格式：<code>dialer-proxy:// 节点A名称,节点B名称#生成的节点名称</code>。始终新增节点并保留 A；省略 <code>#名称</code> 时默认命名为 <code>A名称-B地区码</code>。无效规则会被忽略，Base64 订阅不处理此行。</p>
-		<p style="margin:4px 0 0;color:var(--text-muted);font-size:13px;">Cloudflare 优选 IP 扩展格式：<code>cfip:// 节点或域名匹配 => 优选IP1#别名1, 优选IP2:端口#别名2</code>（加 <code>replace:</code> 前缀可替换原节点，省略 <code>=&gt;</code> 默认匹配全部 CDN 节点；同时对 Clash 与 Base64/Loon 订阅生效）。</p>
-
-		<div class="action-bar">
-			<button class="save-btn" id="saveBtn" onclick="saveData()">
-				<span id="saveBtnText">💾 保存所有配置</span>
-			</button>
-			<span id="saveStatus" class="save-status" aria-live="polite"></span>
+		<div id="tab-guest" class="tab-panel" role="tabpanel" aria-labelledby="tab-guest-button" hidden>
+			${subscriptionCard('访客自适应订阅', '自动识别客户端，仅提供只读订阅。', guestAutoUrl, 'globe', '只读订阅')}
+			${subscriptionCard('访客 Clash / Mihomo', '完整 Clash 配置，无后台管理权限。', guestClashUrl, 'route', '只读订阅', guestClashImport)}
+			${subscriptionCard('访客 Base64 订阅', '通用节点订阅，无后台管理权限。', guestB64Url, 'code', '只读订阅')}
 		</div>
 	</section>
+
+	<section class="settings-section" id="settings" aria-labelledby="settingsTitle">
+		<div class="dashboard-section-heading"><h2 id="settingsTitle">配置设置</h2><p>按需调整分流规则、下载方式与覆写</p></div>
+		<div class="config-grid">
+			<section class="card config-card" aria-labelledby="rulesTitle">
+				<div class="card-header"><div class="section-title-group"><span class="section-icon">${pageIcon('settings')}</span><div><h3 class="card-title" id="rulesTitle" title="Clash 规则转换配置 (SUBCONFIG)">分流规则</h3><p class="card-subtitle">规则集与策略组</p></div></div><span class="config-step">01</span></div>
+				<div class="form-group"><label class="form-label" for="subConfigInput">规则配置链接</label><input type="text" id="subConfigInput" class="input-text" value="${escapeHtml(currentSubConfig)}" placeholder="输入 .ini 配置链接" /></div>
+				<div class="form-group"><label class="form-label" for="subConfigPreset">快速选择预设</label><select class="input-select" id="subConfigPreset" onchange="applyPreset(this.value)">
+					<option value="">选择常用规则集…</option>
+					<option value="https://raw.githubusercontent.com/xiaopowanyi/Base/refs/heads/main/my.ini">个人配置 · my.ini</option>
+					<option value="https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/master/Clash/config/ACL4SSR_Online_Mini.ini">ACL4SSR · 极简版</option>
+					<option value="https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/master/Clash/config/ACL4SSR_Online_MultiCountry.ini">ACL4SSR · 多国家分组</option>
+					<option value="https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/master/Clash/config/ACL4SSR_Online_AdblockPlus.ini">ACL4SSR · 广告过滤增强</option>
+				</select></div>
+				<p class="config-description">按规则配置生成策略组与分流规则，适用于 Clash / Mihomo 订阅。</p>
+			</section>
+
+			<section class="card config-card" aria-labelledby="accelerationTitle">
+				<div class="card-header"><div class="section-title-group"><span class="section-icon">${pageIcon('bolt')}</span><div><h3 class="card-title" id="accelerationTitle">规则集加速与容灾中继</h3><p class="card-subtitle">资源下载与故障转移</p></div></div><span class="config-step">02</span></div>
+				<div class="form-group"><label class="form-label" for="ghProxySelect">下载方式</label><select class="input-select" id="ghProxySelect" onchange="onGhProxySelectChange(this.value)">
+					<option value="worker">Worker 边缘中继 · 推荐</option>
+					<option value="https://gh-proxy.com/">gh-proxy.com 镜像</option>
+					<option value="https://ghfast.top/">ghfast.top 镜像</option>
+					<option value="https://ghproxy.net/">ghproxy.net 镜像</option>
+					<option value="direct">直连 GitHub</option>
+					<option value="custom">自定义镜像…</option>
+				</select></div>
+				<div class="form-group" id="customGhProxyGroup" style="display:none;"><label class="form-label" for="ghProxyInput">自定义镜像前缀</label><input type="text" id="ghProxyInput" class="input-text" value="${escapeHtml(currentGhProxy)}" placeholder="https://gh-proxy.com/" /></div>
+				<div class="relay-status"><span class="badge badge-success" id="ghProxyBadge">● 多源容灾保护</span></div>
+				<p class="config-description">边缘中继支持多源故障转移与 24 小时缓存，可减少规则集下载失败。</p>
+			</section>
+
+			<section class="card config-card" aria-labelledby="overrideTitle">
+				<div class="card-header"><div class="section-title-group"><span class="section-icon">${pageIcon('layers')}</span><div><h3 class="card-title" id="overrideTitle" title="Clash YAML 覆写配置 (OVERRIDE)">YAML 覆写</h3><p class="card-subtitle">统一定制客户端配置</p></div></div><span class="config-step">03</span></div>
+				<div class="form-group"><label class="form-label" for="overrideInput">覆写配置链接</label><input type="text" id="overrideInput" class="input-text" value="${escapeHtml(currentOverride || '')}" placeholder="输入 YAML 链接，留空禁用" /></div>
+				<div class="form-group"><label class="form-label" for="overridePreset">快速选择预设</label><select class="input-select" id="overridePreset" onchange="applyOverridePreset(this.value)">
+					<option value="">选择覆写配置…</option>
+					<option value="https://raw.githubusercontent.com/xiaopowanyi/Base/refs/heads/main/override.yaml">个人配置 · DNS / TUN / 分流</option>
+					<option value="none">不使用覆写</option>
+				</select></div>
+				<p class="config-description">支持 Clash Party 合并语义，统一管理 DNS、TUN 与自定义规则。</p>
+			</section>
+		</div>
+	</section>
+
+	<section class="card nodes-card" id="nodes" aria-labelledby="nodesTitle">
+		<div class="card-header"><div class="section-title-group"><span class="section-icon">${pageIcon('nodes')}</span><div><h2 class="card-title" id="nodesTitle">节点与订阅</h2><p class="card-subtitle">每行一个节点链接或远程订阅地址</p></div></div><div class="btn-group node-toolbar">
+			<button class="btn btn-import" id="masqueImportBtn" onclick="openMasqueImport()">${pageIcon('plus')}导入 MASQUE 文件</button>
+			<button class="btn" onclick="formatDeduplicate()" title="去除重复行并整理">${pageIcon('tidy')}去重整理</button>
+			<button class="btn btn-danger" onclick="clearEditor()" title="清空全部内容">${pageIcon('trash')}清空</button>
+		</div></div>
+		<div class="editor-shell">
+			<div class="editor-header"><span class="editor-file">${pageIcon('file')}LINK.txt</span><div class="editor-stats"><span class="editor-stat-item" id="nodeCount">0 条节点 / 订阅</span><span class="editor-stat-item" id="charCount">0 字符</span></div></div>
+			<textarea class="editor-textarea" id="content" spellcheck="false" aria-label="节点与订阅列表" placeholder="每行填写一个节点链接或远程订阅地址…" oninput="updateStats()">${escapeHtml(content)}</textarea>
+		</div>
+		<div class="editor-caption"><span class="editor-protocols">VLESS <span>·</span> VMess <span>·</span> Trojan <span>·</span> SS <span>·</span> HY2 <span>·</span> MASQUE</span><span>MASQUE 仅加入 Clash / Mihomo 订阅</span></div>
+		<details class="node-help"><summary>链接格式与使用说明</summary><div class="node-help-content">
+			<p>支持 usque JSON 与 Clash / Stash YAML 文件导入。先调整参数并预览，点击“填入节点列表”后才会追加。</p>
+			<p><strong>MASQUE</strong><code>masque://服务器:443?private-key=...&amp;public-key=...&amp;ip=172.16.0.2%2F32#名称</code>参数值使用 URL 编码；选择 Clash / Mihomo 订阅格式。</p>
+			<p><strong>链式中转</strong><code>dialer-proxy:// 节点A名称,节点B名称#生成的节点名称</code>新增节点并保留 A；省略名称时使用 A名称-B地区码。仅处理 Clash / Mihomo 订阅。</p>
+			<p><strong>Cloudflare 优选 IP</strong><code>cfip:// 节点或域名匹配 =&gt; 优选IP1#别名1, 优选IP2:端口#别名2</code>加 <code>replace:</code> 前缀可替换原节点，省略匹配条件则匹配全部 CDN 节点；Clash 与 Base64 / Loon 订阅均生效。</p>
+		</div></details>
+	</section>
+
+	<div class="action-bar">
+		<div class="save-summary"><span id="saveStatus" class="save-status" aria-live="polite">配置已加载</span><span class="save-hint">保存后，订阅配置即时生效</span></div>
+		<button class="save-btn" id="saveBtn" onclick="saveData()">${pageIcon('save')}<span id="saveBtnText">保存所有配置</span></button>
+	</div>
+	<footer class="dashboard-footer"><span>${escapeHtml(FileName)}</span><span>一个入口，管理所有订阅</span></footer>
 </div>
+
+
+<dialog class="masque-import-dialog" id="masqueImportDialog" aria-labelledby="masqueImportTitle">
+	<div class="masque-import-inner">
+		<div class="masque-dialog-header">
+			<div class="masque-title-group">
+				<span class="masque-title-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-4-4 4 4 4-4M5 15v4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4"/></svg></span>
+				<div>
+					<h3 id="masqueImportTitle">导入 MASQUE 配置</h3>
+					<p class="form-desc">选择文件 → 调整参数 → 预览并填入</p>
+				</div>
+			</div>
+			<div class="masque-header-actions">
+				<span class="masque-client-badge">Clash / Mihomo</span>
+				<button class="masque-icon-close" type="button" aria-label="关闭" onclick="closeMasqueImport()">×</button>
+			</div>
+		</div>
+		<div class="masque-workspace">
+		<section class="masque-settings" aria-label="导入文件和参数">
+		<div class="masque-file-row">
+			<button class="btn" type="button" onclick="document.getElementById('masqueFileInput').click()">选择配置文件</button>
+			<div class="masque-file-meta">
+				<span class="masque-file-name" id="masqueFileName">尚未选择文件</span>
+				<span class="masque-file-types">usque JSON · Clash / Stash YAML · 最大 1 MiB</span>
+			</div>
+			<input type="file" id="masqueFileInput" accept=".json,.yaml,.yml,application/json,application/yaml,text/yaml" multiple hidden onchange="importMasqueFiles(this)" />
+		</div>
+		<p class="masque-import-status" id="masqueImportStatus" role="status" aria-live="polite">选择文件后，可调整参数并预览链接。</p>
+		<div id="masqueImportControls" hidden>
+			<h4 class="masque-section-heading"><span class="masque-section-number">01</span> 节点与连接</h4>
+			<div class="masque-import-fields">
+				<div class="form-group">
+					<label class="form-label" for="masqueCandidate">选择文件中的节点 / 端点</label>
+					<select class="input-select" id="masqueCandidate"></select>
+				</div>
+				<div class="form-group">
+					<label class="form-label" for="masqueName">节点名称</label>
+					<input class="input-text" id="masqueName" value="WARP-MASQUE" />
+				</div>
+				<div class="form-group">
+					<label class="form-label" for="masqueServer">WARP 端点</label>
+					<input class="input-text" id="masqueServer" autocomplete="off" />
+				</div>
+				<div class="form-group">
+					<label class="form-label" for="masquePort">端口</label>
+					<input class="input-text" id="masquePort" inputmode="numeric" />
+				</div>
+				<div class="form-group">
+					<label class="form-label" for="masqueNetwork">传输协议</label>
+					<select class="input-select" id="masqueNetwork">
+						<option value="quic">H3 / QUIC</option><option value="h2">H2</option><option value="h3-l4proxy">H3 L4 Proxy</option>
+					</select>
+				</div>
+				<div class="form-group">
+					<label class="form-label" for="masqueMtu">MTU（可选）</label>
+					<input class="input-text" id="masqueMtu" inputmode="numeric" placeholder="留空使用内核默认值" />
+				</div>
+			</div>
+			<h4 class="masque-section-heading"><span class="masque-section-number">02</span> 隧道与解析</h4>
+			<div class="masque-import-fields">
+				<div class="form-group">
+					<label class="form-label" for="masqueIp">IPv4 隧道地址</label>
+					<input class="input-text" id="masqueIp" placeholder="172.16.0.2/32" />
+				</div>
+				<div class="form-group">
+					<label class="form-label" for="masqueIpv6">IPv6 隧道地址</label>
+					<input class="input-text" id="masqueIpv6" placeholder="fd00::2/128" />
+				</div>
+				<div class="form-group">
+					<div class="masque-option-heading">
+						<label class="form-label" for="masqueSni">隧道 SNI</label>
+						<label class="masque-include-toggle"><input type="checkbox" id="masqueUseSni" aria-label="写入 SNI" checked />写入链接</label>
+					</div>
+					<input class="input-text" id="masqueSni" value="maps.google.com" autocomplete="off" spellcheck="false" />
+				</div>
+				<div class="form-group">
+					<div class="masque-option-heading">
+						<label class="form-label" for="masqueDns">远程 DNS</label>
+						<label class="masque-include-toggle"><input type="checkbox" id="masqueUseDns" aria-label="写入 DNS" checked />写入链接</label>
+					</div>
+					<input class="input-text" id="masqueDns" value="1.1.1.1" placeholder="多个地址用逗号分隔" autocomplete="off" spellcheck="false" />
+				</div>
+				<div class="form-group">
+					<label class="form-label" for="masqueUdp">UDP 支持</label>
+					<select class="input-select" id="masqueUdp"><option value="">保持默认</option><option value="true">启用</option><option value="false">禁用</option></select>
+				</div>
+				<div class="form-group">
+					<span class="form-label">DNS 解析方式</span>
+					<label class="masque-check-row"><input type="checkbox" id="masqueRemoteDnsResolve" checked />通过 MASQUE 隧道解析 DNS</label>
+				</div>
+				<p class="masque-field-help">远程 DNS 仅在开启隧道解析后生效。<a href="https://wiki.metacubex.one/config/proxies/masque/" target="_blank" rel="noopener noreferrer">参数文档 ↗</a></p>
+			</div>
+			<details class="masque-advanced">
+				<summary>高级参数 · 证书、拥塞控制与出站</summary>
+				<div class="masque-import-fields">
+					<div class="form-group"><label class="form-label" for="masqueUri">CONNECT URI</label><input class="input-text" id="masqueUri" placeholder="使用内核默认 URI" /></div>
+					<div class="form-group"><label class="form-label" for="masqueSkipCertVerify">跳过证书验证</label><select class="input-select" id="masqueSkipCertVerify"><option value="">保持默认</option><option value="false">验证证书</option><option value="true">跳过验证</option></select></div>
+					<div class="form-group"><label class="form-label" for="masqueHandshakeTimeout">握手超时（秒）</label><input class="input-text" id="masqueHandshakeTimeout" inputmode="numeric" /></div>
+					<div class="form-group"><label class="form-label" for="masqueCongestionController">QUIC 拥塞控制</label><input class="input-text" id="masqueCongestionController" placeholder="bbr" /></div>
+					<div class="form-group"><label class="form-label" for="masqueCwnd">初始拥塞窗口</label><input class="input-text" id="masqueCwnd" inputmode="numeric" /></div>
+					<div class="form-group"><label class="form-label" for="masqueBbrProfile">BBR 配置</label><input class="input-text" id="masqueBbrProfile" placeholder="standard / conservative / aggressive" /></div>
+					<h4 class="masque-section-heading masque-section-divider">协议栈与出站</h4>
+					<div class="form-group"><label class="form-label" for="masqueIpStackMode">IP 协议栈</label><select class="input-select" id="masqueIpStackMode"><option value="">保持默认</option><option value="auto">auto</option><option value="mips">mips</option><option value="gvisor">gvisor</option></select></div>
+					<div class="form-group"><label class="form-label" for="masqueIpStackCongestionController">TCP 拥塞控制</label><select class="input-select" id="masqueIpStackCongestionController"><option value="">保持默认</option><option value="cubic">cubic</option><option value="reno">reno</option><option value="bbr">bbr</option><option value="bbr3">bbr3</option></select></div>
+					<div class="form-group"><label class="form-label" for="masqueDialerProxy">dialer-proxy</label><input class="input-text" id="masqueDialerProxy" /></div>
+					<div class="form-group"><label class="form-label" for="masqueNameCertVerify">name-cert-verify</label><input class="input-text" id="masqueNameCertVerify" /></div>
+					<div class="form-group"><label class="form-label" for="masqueIpVersion">IP 版本策略</label><select class="input-select" id="masqueIpVersion"><option value="">保持默认</option><option value="dual">dual</option><option value="ipv4">ipv4</option><option value="ipv6">ipv6</option><option value="ipv4-prefer">ipv4-prefer</option><option value="ipv6-prefer">ipv6-prefer</option></select></div>
+					<div class="form-group"><label class="form-label" for="masqueInterfaceName">网卡名称</label><input class="input-text" id="masqueInterfaceName" /></div>
+					<div class="form-group"><label class="form-label" for="masqueRoutingMark">路由标记</label><input class="input-text" id="masqueRoutingMark" inputmode="numeric" /></div>
+					<div class="form-group"><label class="form-label" for="masqueTfo">TFO</label><select class="input-select" id="masqueTfo"><option value="">保持默认</option><option value="true">启用</option><option value="false">禁用</option></select></div>
+					<div class="form-group"><label class="form-label" for="masqueMptcp">MPTCP</label><select class="input-select" id="masqueMptcp"><option value="">保持默认</option><option value="true">启用</option><option value="false">禁用</option></select></div>
+					<h4 class="masque-section-heading masque-section-divider">多路复用</h4>
+					<div class="form-group"><label class="form-label" for="masqueSmuxEnabled">SMUX</label><select class="input-select" id="masqueSmuxEnabled"><option value="">保持默认</option><option value="true">启用</option><option value="false">禁用</option></select></div>
+					<div class="form-group"><label class="form-label" for="masqueSmuxProtocol">SMUX 协议</label><select class="input-select" id="masqueSmuxProtocol"><option value="">保持默认</option><option value="smux">smux</option><option value="yamux">yamux</option><option value="h2mux">h2mux</option></select></div>
+					<div class="form-group"><label class="form-label" for="masqueSmuxMaxConnections">SMUX 最大连接数</label><input class="input-text" id="masqueSmuxMaxConnections" inputmode="numeric" /></div>
+					<div class="form-group"><label class="form-label" for="masqueSmuxMinStreams">SMUX 最小流数</label><input class="input-text" id="masqueSmuxMinStreams" inputmode="numeric" /></div>
+					<div class="form-group"><label class="form-label" for="masqueSmuxMaxStreams">SMUX 最大流数</label><input class="input-text" id="masqueSmuxMaxStreams" inputmode="numeric" /></div>
+					<div class="form-group"><label class="form-label" for="masqueSmuxStatistic">SMUX 连接统计</label><select class="input-select" id="masqueSmuxStatistic"><option value="">保持默认</option><option value="true">启用</option><option value="false">禁用</option></select></div>
+					<div class="form-group"><label class="form-label" for="masqueSmuxOnlyTcp">SMUX 仅 TCP</label><select class="input-select" id="masqueSmuxOnlyTcp"><option value="">保持默认</option><option value="true">启用</option><option value="false">禁用</option></select></div>
+					<div class="form-group"><label class="form-label" for="masqueSmuxPadding">SMUX 填充</label><select class="input-select" id="masqueSmuxPadding"><option value="">保持默认</option><option value="true">启用</option><option value="false">禁用</option></select></div>
+					<div class="form-group"><label class="form-label" for="masqueSmuxBrutalEnabled">Brutal 带宽控制</label><select class="input-select" id="masqueSmuxBrutalEnabled"><option value="">保持默认</option><option value="true">启用</option><option value="false">禁用</option></select></div>
+					<div class="form-group"><label class="form-label" for="masqueSmuxBrutalUp">Brutal 上传</label><input class="input-text" id="masqueSmuxBrutalUp" placeholder="50 或 50 Mbps" /></div>
+					<div class="form-group"><label class="form-label" for="masqueSmuxBrutalDown">Brutal 下载</label><input class="input-text" id="masqueSmuxBrutalDown" placeholder="100 或 100 Mbps" /></div>
+				</div>
+			</details>
+		</div>
+		<div class="masque-empty-state"><strong>从一个配置文件开始</strong><p>导入后选择节点，即可编辑 SNI、DNS、传输协议及其他参数。</p></div>
+		</section>
+		<aside class="masque-preview-panel" aria-label="文件和链接预览">
+			<div>
+				<div class="masque-preview-heading"><h4>配置预览</h4><span>实时更新</span></div>
+				<p class="form-desc">参数调整后，下方链接会同步更新。</p>
+			</div>
+			<details class="masque-source-card" id="masqueSourceSection" open hidden><summary>原文件预览</summary><pre class="masque-import-source" id="masqueSourcePreview"></pre></details>
+			<div class="masque-link-card">
+				<label class="form-label" for="masqueLinkPreview"><span class="masque-code-dot" aria-hidden="true"></span> masque:// 链接预览</label>
+				<textarea class="masque-link-preview" id="masqueLinkPreview" readonly spellcheck="false" placeholder="选择配置文件后，在这里预览生成的 masque:// 链接。" aria-describedby="masqueLinkStatus"></textarea>
+				<p class="masque-link-warning" id="masqueLinkStatus" role="status" aria-live="polite">等待导入配置文件。</p>
+			</div>
+			<div class="masque-preview-note"><strong>确认参数后，再手动填入</strong>生成的链接包含连接密钥，仅用于自己的订阅配置。</div>
+		</aside>
+		</div>
+		<div class="masque-dialog-footer">
+			<p class="masque-footer-note"><strong>点击填入后，链接才会加入节点列表</strong>返回页面点击“保存所有配置”后生效</p>
+			<div class="masque-dialog-actions">
+				<button class="btn" type="button" onclick="closeMasqueImport()">取消</button>
+				<button class="btn" id="masqueCopyBtn" type="button" onclick="copyMasqueLink()" disabled>复制链接</button>
+				<button class="save-btn" id="masqueFillBtn" type="button" onclick="insertMasqueLink()" disabled>填入节点列表 <span aria-hidden="true">↗</span></button>
+			</div>
+		</div>
+	</div>
+</dialog>
 
 <!-- Modal QR Code -->
 <div class="modal-backdrop" id="qrModal" onclick="closeQr(event)">
@@ -4406,24 +4828,32 @@ function showToast(msg, duration = 2000) {
 	setTimeout(() => t.classList.remove('show'), duration);
 }
 
-function copyText(text) {
+async function copyText(text) {
 	if (navigator.clipboard && window.isSecureContext) {
-		navigator.clipboard.writeText(text).then(() => {
+		try {
+			await navigator.clipboard.writeText(text);
 			showToast('✅ 已复制到剪贴板');
-		}).catch(() => fallbackCopy(text));
-	} else {
-		fallbackCopy(text);
+			return true;
+		} catch {}
 	}
+	return fallbackCopy(text);
 }
 
 function fallbackCopy(text) {
 	const ta = document.createElement('textarea');
 	ta.value = text;
-	document.body.appendChild(ta);
+	ta.readOnly = true;
+	ta.style.cssText = 'position:fixed;left:-9999px;top:0;';
+	const container = document.querySelector('dialog[open]') || document.body;
+	const previousFocus = document.activeElement;
+	container.appendChild(ta);
 	ta.select();
-	document.execCommand('copy');
-	document.body.removeChild(ta);
-	showToast('✅ 已复制到剪贴板');
+	let copied = false;
+	try { copied = document.execCommand('copy'); }
+	catch {}
+	finally { ta.remove(); if (previousFocus) previousFocus.focus({ preventScroll: true }); }
+	showToast(copied ? '✅ 已复制到剪贴板' : '复制失败，请选中链接手动复制');
+	return copied;
 }
 
 function showQr(title, text) {
@@ -4468,57 +4898,268 @@ function updateStats() {
 		const lower = l.toLowerCase();
 		return !lower.startsWith('dialer-proxy://') && !lower.startsWith('cfip://');
 	});
-	document.getElementById('nodeCount').textContent = '📦 节点/订阅: ' + nodeLines.length + ' 条';
-	document.getElementById('charCount').textContent = '🔤 字符数: ' + text.length;
+	document.getElementById('nodeCount').textContent = nodeLines.length + ' 条节点 / 订阅';
+	document.getElementById('charCount').textContent = text.length + ' 字符';
+}
+
+let masqueImportLinks = [];
+let masqueImportSources = [];
+let masqueImportRevision = 0;
+const MASQUE_DIALOG_SCHEMA = ${JSON.stringify(MASQUE_FIELDS)};
+
+const MASQUE_DIALOG_FIELDS = [
+	['masqueIp', 'ip'], ['masqueIpv6', 'ipv6'], ['masqueMtu', 'mtu'], ['masqueUdp', 'udp'],
+	['masqueUri', 'uri'], ['masqueSkipCertVerify', 'skip-cert-verify'],
+	['masqueHandshakeTimeout', 'handshake-timeout'], ['masqueCongestionController', 'congestion-controller'],
+	['masqueCwnd', 'cwnd'], ['masqueBbrProfile', 'bbr-profile'],
+	['masqueIpStackMode', 'ip-stack.mode'], ['masqueIpStackCongestionController', 'ip-stack.congestion-controller'],
+	['masqueDialerProxy', 'dialer-proxy'], ['masqueNameCertVerify', 'name-cert-verify'],
+	['masqueIpVersion', 'ip-version'], ['masqueInterfaceName', 'interface-name'], ['masqueRoutingMark', 'routing-mark'],
+	['masqueTfo', 'tfo'], ['masqueMptcp', 'mptcp'], ['masqueSmuxEnabled', 'smux.enabled'],
+	['masqueSmuxProtocol', 'smux.protocol'], ['masqueSmuxMaxConnections', 'smux.max-connections'],
+	['masqueSmuxMinStreams', 'smux.min-streams'], ['masqueSmuxMaxStreams', 'smux.max-streams'],
+	['masqueSmuxStatistic', 'smux.statistic'], ['masqueSmuxOnlyTcp', 'smux.only-tcp'],
+	['masqueSmuxPadding', 'smux.padding'], ['masqueSmuxBrutalEnabled', 'smux.brutal-opts.enabled'],
+	['masqueSmuxBrutalUp', 'smux.brutal-opts.up'], ['masqueSmuxBrutalDown', 'smux.brutal-opts.down']
+];
+
+function openMasqueImport() {
+	document.getElementById('masqueImportDialog').showModal();
+}
+
+function closeMasqueImport() {
+	resetMasqueImport();
+	document.getElementById('masqueImportDialog').close();
+}
+
+function resetMasqueImport() {
+	masqueImportRevision++;
+	masqueImportLinks = [];
+	masqueImportSources = [];
+	document.getElementById('masqueImportControls').hidden = true;
+	document.getElementById('masqueSourceSection').hidden = true;
+	document.getElementById('masqueSourcePreview').textContent = '';
+	document.getElementById('masqueFileName').textContent = '尚未选择文件';
+	document.getElementById('masqueLinkPreview').value = '';
+	document.getElementById('masqueFillBtn').disabled = true;
+	document.getElementById('masqueCopyBtn').disabled = true;
+	document.getElementById('masqueLinkStatus').className = 'masque-link-warning';
+	document.getElementById('masqueLinkStatus').textContent = '等待导入配置文件。';
+	document.getElementById('masqueImportBtn').disabled = false;
+	document.getElementById('masqueImportStatus').textContent = '选择文件后，可调整参数并预览链接。';
+}
+
+document.getElementById('masqueImportDialog').addEventListener('cancel', resetMasqueImport);
+
+function maskMasqueFilePreview(content) {
+	try {
+		const data = JSON.parse(content.replace(/^\\uFEFF/, ''));
+		return JSON.stringify(data, (key, value) => /^(?:private_key|endpoint_pub_key|private-key|public-key)$/i.test(key) ? '••••••（已隐藏）' : value, 2);
+	} catch {
+		let secretIndent = -1;
+		return content.split('\\n').map(line => {
+			const indent = line.match(/^ */)[0].length;
+			if (secretIndent >= 0 && line.trim() && indent > secretIndent) return ' '.repeat(indent) + '••••••';
+			if (line.trim()) secretIndent = -1;
+			if (/^\\s*(?:-\\s*)?["']?(?:private-key|public-key|private_key|endpoint_pub_key)["']?\\s*:/.test(line)) {
+				secretIndent = indent;
+				return line.replace(/(:).*/, '$1 "••••••（已隐藏）"');
+			}
+			return line.replace(/([,{]\\s*["']?(?:private-key|public-key|private_key|endpoint_pub_key)["']?\\s*:\\s*)(?:"[^"]*"|'[^']*'|[^,}]+)/gi, '$1"••••••（已隐藏）"');
+		}).join('\\n');
+	}
 }
 
 async function importMasqueFiles(input) {
 	const files = Array.from(input.files || []);
 	if (!files.length) return;
+	resetMasqueImport();
+	const revision = masqueImportRevision;
 	const button = document.getElementById('masqueImportBtn');
 	const status = document.getElementById('masqueImportStatus');
 	button.disabled = true;
 	status.textContent = '正在解析 MASQUE 文件...';
-	let added = 0;
-	let duplicates = 0;
-	const errors = [];
 	try {
+		const errors = [];
 		for (const file of files) {
 			try {
-				if (file.size > ${MAX_MASQUE_IMPORT_BYTES}) throw new Error('文件不能超过 1 MiB');
+				if (file.size > 1048576) throw new Error('文件不能超过 1 MiB');
+				const content = await file.text();
+				if (revision !== masqueImportRevision) return;
 				const endpoint = new URL(window.location.href);
 				endpoint.searchParams.set('import', 'masque');
 				const response = await fetch(endpoint.href, {
 					method: 'POST',
 					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ filename: file.name, content: await file.text() })
+					body: JSON.stringify({ filename: file.name, content })
 				});
 				if (!response.headers.get('Content-Type')?.includes('application/json')) throw new Error('导入失败，请刷新管理页面后重试');
 				const result = await response.json();
+				if (revision !== masqueImportRevision) return;
 				if (!response.ok) throw new Error(result.error || '解析失败');
-				const editor = document.getElementById('content');
-				const seen = new Set(editor.value.split('\\n').map(line => line.trim()));
-				const links = result.links.filter(link => {
-					if (seen.has(link)) { duplicates++; return false; }
-					seen.add(link);
-					return true;
-				});
-				if (links.length) {
-					editor.value += (editor.value && !editor.value.endsWith('\\n') ? '\\n' : '') + links.join('\\n');
-					added += links.length;
-					markDirty();
-					updateStats();
-				}
+				const source = { filename: file.name, preview: maskMasqueFilePreview(content) };
+				masqueImportLinks.push(...result.links);
+				masqueImportSources.push(...result.links.map(() => source));
 			} catch (error) {
+				if (revision !== masqueImportRevision) return;
 				errors.push(file.name + '：' + error.message);
 			}
 		}
-		status.textContent = '已追加 ' + added + ' 个 MASQUE 节点，跳过 ' + duplicates + ' 个重复链接。' + (added ? '请检查后点击“保存所有配置”。' : '') + (errors.length ? ' ' + errors.join('；') : '');
-		showToast(added ? 'MASQUE 链接已加入列表，保存后生效' : (errors.length ? '文件解析失败，请查看导入提示' : '没有新的 MASQUE 节点'));
+		if (!masqueImportLinks.length) throw new Error(errors.join('；') || '未找到有效 MASQUE 节点');
+		document.getElementById('masqueImportControls').hidden = false;
+		const select = document.getElementById('masqueCandidate');
+		select.replaceChildren();
+		masqueImportLinks.forEach((link, index) => {
+			const url = new URL(link);
+			let name = url.hash.slice(1);
+			try { name = decodeURIComponent(name); } catch {}
+			const network = url.searchParams.get('network') || 'quic';
+			const option = document.createElement('option');
+			option.value = String(index);
+			option.textContent = name + ' · ' + network.toUpperCase() + ' · ' + url.hostname + (files.length > 1 ? ' · ' + masqueImportSources[index].filename : '');
+			select.appendChild(option);
+		});
+		select.value = '0';
+		select.onchange = () => loadMasqueCandidate();
+		for (const id of MASQUE_DIALOG_FIELDS.map(([id]) => id).concat(['masqueName', 'masqueServer', 'masquePort', 'masqueNetwork', 'masqueSni', 'masqueDns', 'masqueUseSni', 'masqueUseDns', 'masqueRemoteDnsResolve'])) {
+			const field = document.getElementById(id);
+			field.oninput = updateMasqueLinkPreview;
+			field.onchange = updateMasqueLinkPreview;
+		}
+		loadMasqueCandidate();
+		status.textContent = '已解析 ' + masqueImportLinks.length + ' 个节点 · 可切换端点并调整参数' + (errors.length ? '。' + errors.join('；') : '');
+	} catch (error) {
+		if (revision === masqueImportRevision) status.textContent = error.message;
 	} finally {
-		button.disabled = false;
+		if (revision === masqueImportRevision) button.disabled = false;
 		input.value = '';
 	}
+}
+
+function loadMasqueCandidate() {
+	const index = Number(document.getElementById('masqueCandidate').value);
+	const uri = masqueImportLinks[index];
+	if (!uri) return;
+	document.getElementById('masqueFileName').textContent = masqueImportSources[index].filename;
+	document.getElementById('masqueSourcePreview').textContent = masqueImportSources[index].preview;
+	document.getElementById('masqueSourceSection').hidden = false;
+	const url = new URL(uri);
+	const params = url.searchParams;
+	let name = url.hash.slice(1);
+	try { name = decodeURIComponent(name); } catch {}
+	document.getElementById('masqueName').value = name || 'WARP-MASQUE';
+	document.getElementById('masqueServer').value = url.hostname.replace(/^\\[|\\]$/g, '');
+	document.getElementById('masquePort').value = url.port || '443';
+	let network = params.get('network') || 'quic';
+	if (network.toLowerCase() === 'h3') network = 'quic';
+	document.getElementById('masqueNetwork').value = network;
+	document.getElementById('masqueUseSni').checked = true;
+	document.getElementById('masqueSni').value = params.get('sni') || 'maps.google.com';
+	document.getElementById('masqueUseDns').checked = true;
+	document.getElementById('masqueDns').value = params.getAll('dns').join(', ') || '1.1.1.1';
+	const remoteDns = params.get('remote-dns-resolve');
+	document.getElementById('masqueRemoteDnsResolve').checked = remoteDns === null || remoteDns === 'true' || remoteDns === '1';
+	for (const [id, field] of MASQUE_DIALOG_FIELDS) document.getElementById(id).value = params.get(field) || '';
+	updateMasqueLinkPreview();
+}
+
+function updateMasqueLinkPreview() {
+	const preview = document.getElementById('masqueLinkPreview');
+	const status = document.getElementById('masqueLinkStatus');
+	const button = document.getElementById('masqueFillBtn');
+	const copyButton = document.getElementById('masqueCopyBtn');
+	const uri = masqueImportLinks[Number(document.getElementById('masqueCandidate').value)];
+	if (!uri) { preview.value = ''; button.disabled = true; copyButton.disabled = true; return; }
+	try {
+		let url = new URL(uri);
+		const server = document.getElementById('masqueServer').value.trim().replace(/^\\[|\\]$/g, '');
+		const portText = document.getElementById('masquePort').value.trim();
+		const port = Number(portText);
+		if (!server || /[\\s/?#@]/.test(server) || !/^[0-9]+$/.test(portText) || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('请填写有效的 WARP 端点和 1–65535 端口。');
+		const authority = (server.includes(':') ? '[' + server + ']' : server) + ':' + port;
+		new URL('https://' + authority);
+		url = new URL('masque://' + authority + url.search);
+		const name = document.getElementById('masqueName').value.trim();
+		url.hash = name ? encodeURIComponent(name) : '';
+		for (const field of MASQUE_DIALOG_FIELDS.map(([, field]) => field).concat(['network', 'sni', 'dns', 'remote-dns-resolve'])) url.searchParams.delete(field);
+		url.searchParams.set('network', document.getElementById('masqueNetwork').value || 'quic');
+		const useSni = document.getElementById('masqueUseSni').checked;
+		const useDns = document.getElementById('masqueUseDns').checked;
+		document.getElementById('masqueSni').disabled = !useSni;
+		document.getElementById('masqueDns').disabled = !useDns;
+		if (useSni) {
+			const sni = document.getElementById('masqueSni').value.trim();
+			if (sni && /[\\s/:?#@]/.test(sni)) throw new Error('SNI 请填写域名，不包含协议或路径。');
+			if (sni) url.searchParams.set('sni', sni);
+		}
+		url.searchParams.set('remote-dns-resolve', document.getElementById('masqueRemoteDnsResolve').checked ? 'true' : 'false');
+		if (useDns) {
+			for (const dns of document.getElementById('masqueDns').value.split(/[,\\n]/).map(item => item.trim()).filter(Boolean)) {
+				if (/\\s/.test(dns)) throw new Error('DNS 地址中不能包含空格，多个地址请用逗号分隔。');
+				url.searchParams.append('dns', dns);
+			}
+		}
+		for (const [id, field] of MASQUE_DIALOG_FIELDS) {
+			const value = document.getElementById(id).value.trim();
+			if (value) url.searchParams.set(field, value);
+		}
+		for (const [field, , kind] of MASQUE_DIALOG_SCHEMA) {
+			if (kind !== 'integer' || !url.searchParams.has(field)) continue;
+			const value = url.searchParams.get(field);
+			if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(Number(value)) || (field === 'mtu' && Number(value) === 0)) throw new Error(field + ' 请填写有效的非负整数' + (field === 'mtu' ? '（MTU 不能为 0）' : '') + '。');
+		}
+		for (const [field, family, maxPrefix] of [['ip', 4, 32], ['ipv6', 6, 128]]) {
+			const value = url.searchParams.get(field);
+			if (!value) continue;
+			const parts = value.split('/');
+			const address = parts[0];
+			const prefix = parts[1];
+			let valid = parts.length <= 2 && (prefix === undefined || (/^[0-9]+$/.test(prefix) && Number(prefix) <= maxPrefix));
+			if (family === 4) valid = valid && address.split('.').length === 4 && address.split('.').every(part => /^(0|[1-9][0-9]{0,2})$/.test(part) && Number(part) < 256);
+			else { try { valid = valid && address.includes(':') && new URL('https://[' + address + ']').hostname.startsWith('['); } catch { valid = false; } }
+			if (!valid) throw new Error(field + ' 请填写有效的 IPv' + family + ' 隧道地址。');
+			if (prefix === undefined) url.searchParams.set(field, address + '/' + maxPrefix);
+		}
+		if (url.searchParams.get('network') !== 'h3-l4proxy' && !url.searchParams.get('ip') && !url.searchParams.get('ipv6')) throw new Error('QUIC / H2 至少需要一个 IPv4 或 IPv6 隧道地址。');
+		if (!url.searchParams.get('private-key') || !url.searchParams.get('public-key')) throw new Error('文件中缺少 MASQUE 私钥或服务器公钥。');
+		if (document.getElementById('masqueNetwork').value === 'h3-l4proxy' && url.searchParams.get('udp') === 'true') throw new Error('H3 L4 Proxy 不支持 UDP，请禁用 UDP 或保持默认。');
+		preview.value = url.toString();
+		status.className = 'masque-link-warning is-ready';
+		status.textContent = '链接已生成，确认后点击“填入节点列表”。';
+		button.disabled = false;
+		copyButton.disabled = false;
+	} catch (error) {
+		preview.value = '';
+		status.className = 'masque-link-warning is-error';
+		status.textContent = error.message;
+		button.disabled = true;
+		copyButton.disabled = true;
+	}
+}
+
+async function copyMasqueLink() {
+	const preview = document.getElementById('masqueLinkPreview');
+	const link = preview.value;
+	if (!link || document.getElementById('masqueCopyBtn').disabled) return;
+	const copied = await copyText(link);
+	if (preview.value !== link) return;
+	const status = document.getElementById('masqueLinkStatus');
+	status.className = 'masque-link-warning ' + (copied ? 'is-ready' : 'is-error');
+	status.textContent = copied ? '链接已复制。点击“填入节点列表”可继续导入。' : '复制失败，请选中上方链接手动复制。';
+}
+
+function insertMasqueLink() {
+	updateMasqueLinkPreview();
+	if (document.getElementById('masqueFillBtn').disabled) return;
+	const link = document.getElementById('masqueLinkPreview').value;
+	if (!link) return;
+	const editor = document.getElementById('content');
+	if (editor.value.split('\\n').some(line => line.trim() === link)) { showToast('该 MASQUE 链接已在节点列表中'); return; }
+	editor.value += (editor.value && !editor.value.endsWith('\\n') ? '\\n' : '') + link;
+	markDirty();
+	updateStats();
+	closeMasqueImport();
+	showToast('MASQUE 链接已填入，点击“保存所有配置”后生效');
 }
 
 function formatDeduplicate() {
@@ -4569,7 +5210,7 @@ function onGhProxySelectChange(val) {
 }
 
 (function initGhProxy() {
-	const current = ${JSON.stringify(currentGhProxy)};
+	const current = ${serializeForScript(currentGhProxy)};
 	const select = document.getElementById('ghProxySelect');
 	const input = document.getElementById('ghProxyInput');
 	input.value = current;
@@ -4612,7 +5253,7 @@ function saveData() {
 	const submittedRevision = editRevision;
 
 	btn.disabled = true;
-	btnText.textContent = '⏳ 保存中...';
+	btnText.textContent = '保存中…';
 	statusElem.textContent = '';
 	statusElem.className = 'save-status';
 
@@ -4646,7 +5287,7 @@ function saveData() {
 		statusElem.className = 'save-status is-error';
 	}).finally(() => {
 		btn.disabled = false;
-		btnText.textContent = '💾 保存所有配置';
+		btnText.textContent = '保存所有配置';
 	});
 }
 
@@ -4657,6 +5298,9 @@ updateStats();
 </html>`;
 
 	return new Response(html, {
-		headers: { "Content-Type": "text/html;charset=utf-8" }
+		headers: {
+			"Content-Type": "text/html;charset=utf-8", "Cache-Control": "no-store",
+			"Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"
+		}
 	});
 }

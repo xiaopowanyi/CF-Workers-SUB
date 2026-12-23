@@ -1,161 +1,334 @@
-# ⚙ 自建汇聚订阅 CF-Workers-SUB（原生内置转换引擎版）
+# CF-Workers-SUB
 
-![自建汇聚订阅 CF-Workers-SUB](./sub.png)
+**部署在 Cloudflare Workers / Pages 上的订阅汇聚与转换工具。**
 
-这是一个将多个节点和订阅合并为单一链接的工具。**内置原生轻量级转换引擎，完全无需依赖任何外部第三方后端转换服务（如 subconverter）**，毫秒级响应，彻底杜绝节点信息泄露与超时问题。
+将自建节点和多个远程订阅合并为一个入口，生成 Clash / Mihomo YAML 或 Base64 订阅。节点解析、去重、策略组生成和 YAML 覆写在自己的 Worker 内完成，无需额外部署订阅转换服务。
 
-> [!TIP]
-> **🚀 原生内置转换**：本版本直接在 Cloudflare Worker 本地完成所有节点解析、订阅聚合、规则分组与 Clash / Base64 配置生成，零外部网络中转，隐私安全 100% 保障，节点数量庞大时也能即刻响应！
+[快速部署](#快速部署) · [日常使用](#日常使用) · [MASQUE](#masque) · [规则与覆写](#规则与覆写) · [环境变量](#环境变量) · [常见问题](#常见问题)
 
----
+## 功能概览
 
-## 🛠 功能特点
+- **多来源汇聚**：接收节点链接、远程明文订阅、Base64 订阅，以及远程 Clash YAML 的 `proxies`。
+- **两种输出格式**：自动识别客户端，也可通过参数固定输出 Clash / Mihomo 或 Base64。
+- **Web 管理**：编辑节点、切换规则预设、设置下载方式和 YAML 覆写，提供复制链接、二维码及 Clash 导入入口，适配桌面与手机。
+- **MASQUE 导入**：读取 usque JSON、Clash / Stash YAML，调整参数并预览 `masque://` 链接，确认后手动填入。
+- **规则与覆写**：支持 INI 规则配置、规则下载中继、镜像容灾，以及 `+rules`、`rules+`、`key!` 等合并操作。
+- **节点扩展**：支持 `dialer-proxy://` 链式中转和 `cfip://` Cloudflare 优选 IP 扩展；去重时区分连接参数。
 
-1. **原生 Clash (Mihomo) 配置生成：** 
-   - 自动生成标准规范的 Clash / Mihomo YAML 配置文件。
-   - 包含科学策略组：`节点选择`、`♻️ 自动选择`（url-test 延迟选优）、`🔯 故障转移`、`全球直连`、`全球拦截`、`🐟 漏网之鱼` 等。
-   - 支持通过 `dialer-proxy:// 节点A名称,节点B名称#生成的节点名称` 生成链式中转节点；仅在 Clash / Mihomo 配置中生效，无效或循环规则会被忽略。
-   - 支持通过 `cfip:// 匹配条件 => 优选IP1#别名1, 优选IP2#别名2` 为 CDN 节点扩展 Cloudflare 优选 IP（同时保留原 `sni`、`host` 与 `alpn`），**同时作用于 Clash 与 Base64 / Loon 订阅**。
-   - 完整保留节点 `alpn`（如 `alpn=http%2F1.1`）、`fp`（`client-fingerprint`）与 `udp` 参数，支持 URI、Clash YAML（含多行与行内数组列表）及 Base64 双向往返。
-   - **支持自定义规则配置文件 (SUBCONFIG)**：支持在后台管理页面自由选择预设或填写任何远程 `.ini` 规则集链接（如 `my.ini` 或 ACL4SSR 系列），自动生成对应的 `rule-providers` 与分流规则。
-2. **原生 Base64 订阅生成：**
-   - 将所有汇聚的自建节点和远程订阅解码后重新整合成纯净的 Base64 订阅链接，兼容 v2rayN、v2rayNG、Shadowrocket、NekoBox 等。
-3. **服务端 Clash YAML 覆写引擎（基于 Clash Party 深度合并规范）：**
-   - **一处配置，全端生效**：无需在每台手机、电脑客户端上手动配置覆写，直接在服务端生成订阅时完成深度合并！
-   - 完全遵循 Clash Party 语义规范：支持 `+rules`（前置优先规则）、`rules+`（追加兜底规则）、`key!`（强制替换对象）、递归合并对象属性与清空数组（如 `fallback: []` 彻底防 DNS 泄露）。
-   - 支持通过后台管理面板、KV (`OVERRIDE.txt`)、环境变量 (`OVERRIDE`) 或 URL 参数 (`?override=` / `?ov=`) 灵活配置与即时切换。
-4. **真实节点参数保真（不预设多余默认值）：**
-   - 严格根据节点链接填写的参数生成配置，不强制注入 `client-fingerprint`、`skip-cert-verify` 等默认字段，把控制权还给客户端自行处理默认策略。
-   - 支持通过 `SCV` 环境变量控制证书验证全局策略。
-5. **多格式与多协议深度支持：**
-   - 协议支持：VLESS（含 Reality / XTLS / WS / gRPC）、VMess、Trojan、Shadowsocks (SS)、ShadowsocksR (SSR)、Hysteria 2 (Hy2)、TUIC，以及 MASQUE（支持通过本项目的链接格式汇聚并生成 Mihomo 配置）。
-   - 订阅聚合：支持聚合明文节点、Base64 订阅，以及**直接从远程 Clash YAML 订阅中提取 proxies 节点**。
-6. **便捷的 Web 可视化管理面板：**
-   - 绑定 KV 并设置随机的 `TOKEN` 后，访问 `/{TOKEN}` 即可进入管理面板，在线编辑保存节点列表、SUBCONFIG 规则集、GHPROXY 镜像中继与 OVERRIDE 覆写配置，并自动生成快捷二维码。
+| 协议 / 功能 | Clash / Mihomo 输出 | Base64 输出 |
+| --- | --- | --- |
+| VLESS、VMess、Trojan、SS、SSR、Hysteria 2、TUIC | 支持 | 支持 |
+| MASQUE | 支持，需要内核支持 | 自动排除 |
+| 规则集、策略组、YAML 覆写 | 支持 | — |
+| `dialer-proxy://` 指令 | 支持 | 忽略 |
+| `cfip://` 指令 | 支持 | 支持 |
 
----
+客户端能否使用某个节点，取决于其内核和版本。远程 YAML 会提取已实现字段映射的节点配置；其中的策略组、规则等内容通过本项目的规则配置与覆写单独管理。
 
-## 📦 部署方法
+## 界面预览
 
-### 方式一：Cloudflare Worker 快速部署（推荐）
+新版管理页将订阅入口、配置项和节点编辑区集中展示，底部固定保存操作。
 
-1. 在 Cloudflare Worker 控制台中创建一个新的 Worker。
-2. 将项目根目录下的 [_worker.js](file:///_worker.js) 内容完整复制并粘贴到 Worker 代码编辑器中保存并部署。
-3. （可选）在 Worker 设置中绑定一个名为 `KV` 的 KV 命名空间，即可启用 Web 在线编辑后台。
-4. 访问 `https://your-worker.workers.dev/auto` 即可开始使用！
+![订阅管理页，使用演示配置](docs/images/dashboard.jpg)
 
-### 方式二：Cloudflare Pages 部署
+<details>
+<summary>查看 MASQUE 导入弹窗</summary>
 
-1. Fork 本项目到您的 GitHub 仓库。
-2. 在 Cloudflare 控制台选择 Pages -> 连接到 Git，选择本项目进行部署。
-3. 绑定自定义域并在环境变量或 KV 绑定设置即可。
+选择文件后，左侧调整节点与隧道参数，右侧查看原文件和实时生成的链接。点击“填入节点列表”才会追加。
 
----
+![MASQUE 导入弹窗，使用演示配置和演示密钥](docs/images/masque-import.jpg)
 
-## 📋 环境变量说明
+</details>
 
-| 变量名 | 示例 | 必填 | 备注 | 
-|---|---|---|---|
-| `TOKEN` | `请设置随机长令牌` | ✅ | 主订阅与后台管理访问凭证；请勿使用公开或容易猜到的值。未设置时，主订阅与管理入口会关闭。 |
-| `GUEST` / `GUESTTOKEN` | `visitor123` | ❌ | 访客订阅凭证，只允许获取订阅，无法查看与编辑后台配置 | 
-| `SUBCONFIG` | `https://raw.githubusercontent.com/xiaopowanyi/Base/refs/heads/main/my.ini` | ❌ | Clash 规则集配置文件链接（也可直接在 Web 后台在线填写保存） |
-| `OVERRIDE` | `https://raw.githubusercontent.com/xiaopowanyi/Base/refs/heads/main/override.yaml` | ❌ | Clash YAML 覆写文件链接或 YAML 文本（遵循 Clash Party 规范，也可在 Web 后台保存或设为 `none` 禁用） |
-| `GHPROXY` | `worker` | ❌ | 规则集加速模式：`worker`（默认多源容灾）、`direct`（直连）、或镜像前缀 |
-| `LINK` | `vless://... \n vmess://...` | ❌ | 节点链接与订阅链接列表（未绑定 KV 时使用环境变量作为数据源） |
-| `LINKSUB` | `https://sub1.com \n https://sub2.com` | ❌ | 远程订阅链接列表 |
-| `SUBNAME` | `CF-Workers-SUB` | ❌ | 导出的订阅与文件名称 |
-| `SUBUPTIME` | `6` | ❌ | 客户端订阅自动更新时间间隔（小时） |
-| `SCV` | `false` | ❌ | 是否跳过 TLS 证书验证（默认 `false` 保障安全；自签名证书可设为 `true`） |
-| `TGTOKEN` | `6894123456:XXXXXX` | ❌ | Telegram 访问通知机器人 Token |
-| `TGID` | `6946912345` | ❌ | 接收 TG 通知的账户或群组数字 ID |
+## 快速部署
 
----
+### Cloudflare Workers（推荐）
 
-## 🔗 客户端订阅方式
+1. 在 Cloudflare 控制台创建 Worker，将 [_worker.js](./_worker.js) 完整粘贴到代码编辑器，保存并部署。
+2. 在 Worker 的变量与机密中添加 `TOKEN`，使用随机长字符串作为管理员凭证。
+3. 创建 KV 命名空间，在 Worker 的绑定中添加 KV，**绑定名称必须为 `KV`**。
+4. 使用浏览器打开 `https://你的域名/{TOKEN}`，将 `{TOKEN}` 替换为实际令牌。
+5. 在“节点与订阅”中每行填写一个节点或远程订阅地址，点击“保存所有配置”，再复制适合客户端的订阅链接。
 
-- **自适应订阅（推荐）**：`https://你的域名/auto`（自动根据客户端 UA 返回 Clash 配置或 Base64 订阅）
-- **强制 Clash 订阅**：`https://你的域名/auto?clash`
-- **强制 Base64 订阅**：`https://你的域名/auto?b64`
-- **指定规则配置**：`https://你的域名/auto?clash&config=https://.../custom.ini`
-- **指定/切换覆写配置**：`https://你的域名/auto?clash&override=https://.../override.yaml`（简写 `&ov=...`）
-- **临时禁用覆写**：`https://你的域名/auto?clash&override=none`
+KV 用于保存管理页配置。也可省略 KV，在环境变量 `LINK`、`LINKSUB` 中设置来源；这种方式通过环境变量维护配置。
 
-### MASQUE 链接汇聚（Clash / Mihomo）
+> 首次使用时请配置自己的节点来源。当前代码在来源尚未配置时会使用内置远程订阅；在管理页主动清空并保存后，会保留空列表。内置来源与默认规则见[配置来源与优先级](#配置来源与优先级)。
 
-在后台节点列表或环境变量 `LINK` 中，每行填写一条 MASQUE 链接；Worker 会解析参数、加入自动汇聚与策略组，并通过 `?clash` 输出 Mihomo 的 `type: masque` 配置。远程明文、Base64 和 Clash YAML 订阅中的 MASQUE 节点也支持汇聚。
+### Cloudflare Pages
 
-也可以点击后台节点列表右上方的 **“导入 MASQUE 文件”**，选择 usque 导出的 `.json` 或 Clash `.yaml` / `.yml` 文件（支持多选，单个文件最大 1 MiB）。后端解析完成后，会把生成的 `masque://` 链接追加到编辑框；检查后点击 **“保存所有配置”** 生效。导入会跳过重复链接，并显示各文件的解析错误。
+1. Fork 本仓库，在 Cloudflare Pages 中连接该仓库。
+2. 构建设置选择无框架，构建命令留空，构建输出目录设为 `.`，使项目根目录的 `_worker.js` 作为高级模式入口。
+3. 在运行环境中设置 `TOKEN`，按需绑定名称为 `KV` 的 KV 命名空间。
+4. 部署后访问 `https://你的项目.pages.dev/{TOKEN}`，后续操作与 Workers 相同。修改变量或绑定后重新部署以应用设置。
 
-- usque JSON：读取 `private_key`、`endpoint_pub_key`、`ipv4`、`ipv6`，自动清理公钥的 PEM 头尾和换行；按文件实际提供的 `endpoint_v4`、`endpoint_v6`、`endpoint_h2_v4`、`endpoint_h2_v6` 分别生成 QUIC / H2 节点。端口未提供时使用 443，启用 UDP；不会把设备 ID 等账号管理字段写入链接。
-- Clash YAML：提取 `proxies` 中的 MASQUE 节点，保留专用参数、通用出站字段和嵌套配置。其他协议节点不会作为 MASQUE 导入。
-- **MASQUE 只加入 Clash / Mihomo 订阅。** `?b64` / `?base64` 和自适应选择 Base64 时，都会排除 MASQUE，保留其他协议节点。
+本仓库提供 [wrangler.toml](./wrangler.toml)，使用 Wrangler 部署时，请替换其中注释示例的 KV ID，并单独配置 `TOKEN`。
 
-下面是本项目约定的输入格式，替换服务器、密钥和地址后即可使用：
+## 日常使用
+
+### 管理页
+
+绑定 KV 后，使用浏览器直接访问管理员地址 `/{TOKEN}`，保留无查询参数的入口即可打开管理页。
+
+1. **添加来源**：在编辑区每行填写一个节点链接或 HTTP / HTTPS 订阅地址，`#` 开头的整行可作为注释。
+2. **调整配置**：选择规则预设、下载方式和 YAML 覆写；按需使用去重整理或 MASQUE 文件导入。
+3. **保存并更新**：点击“保存所有配置”，然后在客户端更新订阅。
+
+编辑、导入和“填入节点列表”都会先保留在页面中，点击“保存所有配置”后才写入 KV。
+
+节点来源示例，替换域名、凭证和订阅地址后使用：
 
 ```text
-masque://masque.example.com:443?private-key=CLIENT_ECDSA_KEY&public-key=SERVER_ECDSA_KEY&ip=172.16.0.2%2F32&network=quic&udp=true#MASQUE
+# 自建节点
+vless://YOUR_UUID@node.example.com:443?security=tls&type=ws&sni=node.example.com&host=node.example.com&path=%2Fws#My-VLESS
+trojan://YOUR_PASSWORD@trojan.example.com:443?sni=trojan.example.com#My-Trojan
+
+# 远程订阅
+https://subscription.example.com/your-subscription
 ```
 
-| 参数 | 说明 |
-|---|---|
-| `private-key` / `public-key` | 必填，Base64 编码的 ECDSA 客户端私钥 / 服务器公钥，使用实际 MASQUE 配置中的值 |
-| `ip` / `ipv6` | 本地隧道地址，如 `172.16.0.2/32`、`fd00::2/128`；普通 QUIC / H2 模式至少填写一项 |
-| `network` | 可选：`quic`（Mihomo 默认值）、`h2`、`h3-l4proxy`；后者不支持 UDP，应填写 `udp=false` |
-| `sni` / `uri` | 可选，服务器 SNI / CONNECT URI |
-| `mtu` / `udp` | 可选，MTU / 是否启用 UDP；布尔值支持 `true/false` 和 `1/0` |
-| `skip-cert-verify` / `handshake-timeout` | 可选，跳过证书验证 / 握手超时秒数，保留显式的 `false` 和 `0` |
-| `remote-dns-resolve` / `dns` | 可选，远程 DNS 开关 / DNS 地址列表；多个 DNS 用逗号分隔或重复填写 `dns=` |
-| `congestion-controller` / `cwnd` / `bbr-profile` | 可选，QUIC 拥塞控制参数 |
-| `ip-stack.mode` / `ip-stack.congestion-controller` | 可选，对应 Mihomo 中嵌套的 `ip-stack` 配置 |
-| `dialer-proxy` | 可选，指定中转节点名称 |
-| `ip-version` | 可选，出站 IP 策略：`dual`、`ipv4`、`ipv6`、`ipv4-prefer`、`ipv6-prefer` |
-| `interface-name` / `routing-mark` | 可选，绑定的网卡名称 / 路由标记整数 |
-| `tfo` / `mptcp` | 可选，TCP Fast Open / Multi Path TCP；仅对 TCP 传输生效 |
-| `name-cert-verify` | 可选，保留内核同名字段；当前 Mihomo MASQUE 中是占位参数，不改变证书名称校验行为 |
-| `smux.enabled` / `smux.protocol` | 可选，多路复用开关 / 协议（`smux`、`yamux`、`h2mux`） |
-| `smux.max-connections` / `smux.min-streams` / `smux.max-streams` | 可选，多路复用连接数及流数量参数 |
-| `smux.statistic` / `smux.only-tcp` / `smux.padding` | 可选，连接统计 / 仅 TCP / 填充开关 |
-| `smux.brutal-opts.enabled` / `smux.brutal-opts.up` / `smux.brutal-opts.down` | 可选，TCP Brutal 开关 / 上传 / 下载带宽，支持内核接受的带宽值与单位 |
+### 客户端订阅
 
-嵌套字段在链接中用点号表示，如 `&smux.enabled=true&smux.brutal-opts.up=50`，后端会还原为多层 YAML。`smux` 需要服务端支持 sing-mux；连接数和流数量的组合限制请遵循 [Mihomo 通用字段文档](https://wiki.metacubex.one/config/proxies/)。
+以下 `{TOKEN}` 可替换为管理员令牌或访客令牌。管理员链接具备配置编辑权限；分享订阅时，使用管理页“访客”页签下的链接。
 
-所有参数值使用 URL 编码，尤其密钥中的 `+`、`/`、`=` 应编码为 `%2B`、`%2F`、`%3D`。可以用 JavaScript 自动生成链接，避免手动编码：
+| 用途 | 地址 |
+| --- | --- |
+| 自动识别客户端 | `https://你的域名/{TOKEN}` |
+| Clash / Mihomo | `https://你的域名/{TOKEN}?clash` |
+| Base64 通用订阅 | `https://你的域名/{TOKEN}?b64` |
+| 临时指定 INI 规则 | `https://你的域名/{TOKEN}?clash&config=编码后的规则URL` |
+| 临时指定 YAML 覆写 | `https://你的域名/{TOKEN}?clash&override=编码后的覆写URL` |
+| 本次禁用覆写 | `https://你的域名/{TOKEN}?clash&override=none` |
+| 请求刷新规则与覆写缓存 | `https://你的域名/{TOKEN}?clash&flush=1` |
+
+`?meta`、`?mihomo` 等同于 `?clash`，`?base64` 等同于 `?b64`，`ov` 是 `override` 的简写。查询参数仅影响当前请求，不会保存到管理页配置。
+
+自动识别会根据客户端 User-Agent 选择格式。客户端识别不符合预期时，直接使用 `?clash` 或 `?b64`。嵌套的规则 / 覆写 URL 应整体编码，尤其是其中的 `&`、`#`；可用 `URL.searchParams.set()` 生成参数。
+
+## MASQUE
+
+**MASQUE 仅加入 Clash / Mihomo 输出。** 使用支持 MASQUE 的 Mihomo 内核，并选择 `?clash` 订阅；Base64 输出会排除 MASQUE，保留其他协议节点。
+
+### 从文件导入
+
+1. 点击管理页的“导入 MASQUE 文件”。
+2. 选择 usque 导出的 `.json`，或包含 MASQUE 节点的 Clash / Stash `.yaml`、`.yml` 文件。支持多选，单个文件最大 **1 MiB**。
+3. 切换文件中的节点 / 端点，调整服务器、端口、传输协议、MTU、隧道地址、SNI、DNS 及高级参数。
+4. 查看原文件预览和生成的 `masque://` 链接；可复制链接，或点击“填入节点列表”。
+5. 返回管理页，点击“保存所有配置”。取消或关闭弹窗会放弃本次预览。
+
+| 导入格式 | 处理方式 |
+| --- | --- |
+| usque JSON | 读取 `private_key`、`endpoint_pub_key`、`ipv4`、`ipv6`；按实际存在的 `endpoint_v4`、`endpoint_v6`、`endpoint_h2_v4`、`endpoint_h2_v6` 分别生成 QUIC / H2 节点。清理密钥 PEM 头尾与空白，端口缺省为 443，UDP 缺省为启用。 |
+| Clash / Stash YAML | 提取 `proxies` 中的 `type: masque` 节点，保留已支持的专用参数和嵌套设置；Stash 的 `network: h3` 转换为 Mihomo 的 `network: quic`。 |
+
+文件已有的 SNI、DNS 会回填；未提供时，弹窗预填 `maps.google.com` 和 `1.1.1.1`，可修改或取消写入。`dns` 需要开启 `remote-dns-resolve` 才会生效。原文件预览隐藏密钥，生成的链接包含连接密钥，应按订阅凭证保管。
+
+### 手动生成链接
+
+`masque://` 是**本项目约定的汇聚输入格式**。可直接写入节点列表或 `LINK`，也可由远程明文、Base64、Clash YAML 订阅汇聚得到；客户端通过生成的 Mihomo YAML 使用节点。
+
+使用 `URLSearchParams` 构造链接，避免密钥中的 `+`、`/`、`=` 被错误解析：
 
 ```javascript
 const params = new URLSearchParams({
-  'private-key': '实际的Base64客户端ECDSA私钥',
-  'public-key': '实际的Base64服务器ECDSA公钥',
+  'private-key': '替换为客户端的Base64 ECDSA私钥',
+  'public-key': '替换为服务器的Base64 ECDSA公钥',
   ip: '172.16.0.2/32',
   network: 'quic',
   udp: 'true'
 });
-const link = 'masque://masque.example.com:443?' + params.toString() + '#' + encodeURIComponent('香港 MASQUE');
+const link = 'masque://masque.example.com:443?' + params.toString()
+  + '#' + encodeURIComponent('My-MASQUE');
 console.log(link);
 ```
 
-服务器和端口必须显式填写，IPv6 服务器使用 `[IPv6]:端口` 格式。未填写的可选参数不注入默认值；缺失必要字段或参数类型不合法的节点会被忽略。去重时会区分密钥、隧道地址和其他 MASQUE 参数，保留同一服务器的不同配置。
+服务器和端口必须显式填写；IPv6 服务器使用 `[IPv6]:端口`。QUIC / H2 至少提供 `ip`、`ipv6` 中的一项；`h3-l4proxy` 不支持 UDP，不可设置 `udp=true`。直接解析链接时，未提供的可选参数通常交由内核使用默认值，显式的 `false` 和 `0` 会保留。
 
-上述 `masque://` 是本项目的汇聚输入格式。客户端使用 `?clash` 订阅获取生成的 YAML，并使用支持 MASQUE 的 Mihomo 内核；Base64 订阅不输出这些链接。字段含义见 [Mihomo MASQUE 官方文档](https://wiki.metacubex.one/config/proxies/masque/)。
+<details>
+<summary>查看 MASQUE 链接参数</summary>
 
-### 节点链式中转（仅 Clash / Mihomo）
+| 参数 | 说明 |
+| --- | --- |
+| `private-key` / `public-key` | 必填，客户端 ECDSA 私钥与服务器公钥，使用实际配置中的 Base64 值。 |
+| `ip` / `ipv6` | 本地隧道地址，支持地址或 CIDR，如 `172.16.0.2/32`、`fd00::2/128`。 |
+| `network` | `quic`、`h2`、`h3-l4proxy`；输入 `h3` 会归一为 `quic`。 |
+| `sni` / `uri` | 服务器 SNI / CONNECT URI。 |
+| `mtu` / `udp` | MTU / UDP 开关；布尔值支持 `true/false`、`1/0`。 |
+| `skip-cert-verify` / `handshake-timeout` | 跳过证书验证 / 握手超时秒数。 |
+| `remote-dns-resolve` / `dns` | 远程 DNS 开关 / DNS 列表；多个地址用逗号分隔或重复填写 `dns=`。 |
+| `congestion-controller` / `cwnd` / `bbr-profile` | QUIC 拥塞控制参数。 |
+| `ip-stack.mode` / `ip-stack.congestion-controller` | 嵌套的 IP 协议栈设置。 |
+| `dialer-proxy` | 中转节点名称。 |
+| `ip-version` | `dual`、`ipv4`、`ipv6`、`ipv4-prefer`、`ipv6-prefer`。 |
+| `interface-name` / `routing-mark` | 绑定网卡 / 路由标记。 |
+| `tfo` / `mptcp` | TCP Fast Open / Multi Path TCP；适用性由传输方式决定。 |
+| `name-cert-verify` | 保留内核同名字段；当前 Mihomo MASQUE 中不改变证书名称校验行为。 |
+| `smux.enabled` / `smux.protocol` | 多路复用开关 / 协议：`smux`、`yamux`、`h2mux`。 |
+| `smux.max-connections` / `smux.min-streams` / `smux.max-streams` | 多路复用连接数与流数量。 |
+| `smux.statistic` / `smux.only-tcp` / `smux.padding` | 统计 / 仅 TCP / 填充开关。 |
+| `smux.brutal-opts.enabled` / `smux.brutal-opts.up` / `smux.brutal-opts.down` | TCP Brutal 开关 / 上传与下载带宽。 |
 
-在节点与机场订阅列表中，节点链接或订阅链接之外单独增加一行：
+嵌套字段用点号连接，例如 `smux.enabled=true`、`smux.brutal-opts.up=50`，输出时还原为多层 YAML。`smux` 需要服务端支持 sing-mux，参数组合与内核限制见 [Mihomo 通用字段](https://wiki.metacubex.one/config/proxies/)及 [MASQUE 文档](https://wiki.metacubex.one/config/proxies/masque/)。
+
+</details>
+
+## 规则与覆写
+
+### INI 规则配置
+
+通过管理页或 `SUBCONFIG` 指定 INI 配置，生成相应的策略组、`rule-providers` 和分流规则。支持 `ruleset`、`custom_proxy_group` 等已实现配置项；也可通过环境变量直接提供 INI 文本。
+
+```ini
+[custom]
+ruleset=国内直连,https://example.com/rules/direct.list
+ruleset=国内直连,[]GEOIP,CN
+ruleset=节点选择,[]FINAL
+```
+
+上例需替换为可访问的规则地址。管理页内置常用预设，通常可先选择预设，再按需调整。
+
+### YAML 覆写
+
+通过管理页、`OVERRIDE` 或 `?override=` 提供 YAML 地址 / 文本，合并到生成的 Clash 配置中。设为 `none`、`off`、`false` 或保存空值可禁用覆写。
+
+| 写法 | 合并效果 |
+| --- | --- |
+| 普通对象 | 递归合并子字段。 |
+| 普通数组 | 替换原数组；`[]` 可清空数组。 |
+| `+rules` | 将规则前置。 |
+| `rules+` | 将规则追加到末尾，执行顺序仍受已有 `MATCH` 规则影响。 |
+| 对象键 `key!` | 替换整个对象，而非递归合并。 |
+
+```yaml
+dns:
+  enable: true
+  nameserver:
+    - https://dns.alidns.com/dns-query
+  fallback: []
++rules:
+  - DOMAIN-SUFFIX,example.com,DIRECT
+```
+
+项目使用轻量 YAML 解析器处理常用配置结构。复杂 YAML 语法（如锚点、别名、多行块标量）不保证兼容，覆写后应使用客户端内核检查最终配置。
+
+默认生成的 Mihomo 控制接口监听 `127.0.0.1:9090`。需要局域网管理时，在自己的覆写中显式配置 `external-controller` 和 `secret`；覆写也可改变其他基础配置。
+
+### 下载方式与缓存
+
+| 下载方式 | 客户端获取规则的行为 |
+| --- | --- |
+| `worker`（默认） | 支持的规则地址经本 Worker 的 `/{TOKEN}/rule` 中继；源站失败时尝试镜像，规则缓存 24 小时。 |
+| `direct` | 客户端使用原始规则地址。 |
+| 镜像前缀 | 为支持的 GitHub 规则地址添加指定镜像前缀，例如 `https://gh-proxy.com/`。 |
+
+GitHub 规则可使用上述中继 / 镜像方式；`kelee.one` 等特定源会通过 Worker 携带所需 User-Agent 获取。Worker 读取远程 INI 与覆写时也会尝试候选来源，并使用 10 分钟内存缓存。上游可用性仍会影响更新结果；使用公共镜像时，该镜像会收到对应资源的请求。
+
+## 节点扩展
+
+### 链式中转
+
+在节点列表中单独添加一行：
 
 ```text
 dialer-proxy:// 节点A名称,节点B名称#生成的节点名称
 ```
 
-例如 `dialer-proxy:// 节点A,节点B#A经B` 会保留节点 A，并额外生成名为 `A经B` 的节点。该节点复制 A 的参数，通过 B 节点中转，最终仍由 A 落地。A、B 名称按聚合后输出的节点名称匹配。省略 `#生成的节点名称` 时仍会生成新节点，名称默认为 `A名称-B所在地区码`，例如 `A名称-HK`；A 不会被修改。无法识别地区码、节点不存在、格式错误、生成名称冲突或规则形成循环时，对应规则会被忽略，不影响其他有效规则和订阅生成。Base64 订阅会忽略此指令并保持原有输出。Mihomo 的 `dialer-proxy` 字段语义见[官方文档](https://wiki.metacubex.one/en/config/proxies/dialer-proxy/)。
+例如 `dialer-proxy:// 节点A,节点B#A经B` 会复制 A 的配置，生成 `A经B`，由 B 中转、A 落地，原节点保留。名称按汇聚后的节点名称匹配。
 
-### Cloudflare 优选 IP 扩展（Clash 与 Base64 / Loon 通用）
+省略 `#生成的节点名称` 时，使用 `A名称-B所在地区码`，如 `A名称-HK`；无法识别 B 的地区码时，需显式填写名称。无效引用、命名冲突等规则会被忽略。此指令仅作用于 Clash / Mihomo，字段语义见 [Mihomo dialer-proxy 文档](https://wiki.metacubex.one/en/config/proxies/dialer-proxy/)。
 
-在节点列表中单独增加一行：
+### Cloudflare 优选 IP
+
+在节点列表中添加 `cfip://` 指令，使用已有优选结果扩展 CDN 节点。该功能按给定地址生成节点，地址可用性由使用者确认。
 
 ```text
-cfip:// 节点或域名匹配 => 优选IP1#别名1, 优选IP2:端口#别名2
+# 指定匹配条件，保留原节点
+cfip:// sg.example.com => 104.16.0.1#线路1, 172.67.0.1:443#线路2
+
+# 生成后替换原节点
+cfip:// replace: sg.example.com => 104.16.0.1#优选
+
+# 省略匹配条件，自动选择符合条件的 CDN 节点
+cfip:// 104.16.0.1#线路1, 172.67.0.1#线路2
 ```
 
-- 默认保留原节点，并为每个匹配到的节点按指定优选 IP（支持 IPv4、带括号 `[IPv6]:端口` 及优选域名）生成克隆节点，自动继承原 `sni`、WebSocket `Host` 请求头、`alpn` 与 `fp`（若原节点省略了 `sni` / `host`，会自动从原 `server` 补全）。
-- 在指令前加上 `replace:`（例如 `cfip:// replace: sg.example.com => 104.16.0.1#移动, 172.67.0.1#电信`）可在生成优选节点后移除原节点。
-- 省略 `匹配条件 =>`（如 `cfip:// 104.16.0.1#CF1, 104.16.0.2#CF2`）时，自动匹配所有开启 TLS 的 WS/gRPC/H2 CDN 节点（跳过 Reality/SS/SSR/直连节点）。
-- 与 `dialer-proxy://` 不同，`cfip://` 对 `?clash` 和 `?b64` 订阅**同时生效**，便于 iPhone Loon 等通过 Base64 订阅同步获取优选节点。
+支持 IPv4、`[IPv6]:端口` 和域名，继承原节点的 SNI、WebSocket Host、ALPN 等连接参数；缺省的 SNI / Host 可从原服务器名补全。自动匹配适用于已开启 TLS 的 WS / gRPC / H2 CDN 节点，会跳过 Reality 等不适用的节点。扩展结果同时用于 Clash 与 Base64 输出。
+
+## 配置来源与优先级
+
+绑定 KV 后，节点列表读取 `LINK.txt`，不会再合并环境变量 `LINK`、`LINKSUB`。未绑定 KV 时，使用 `LINK` 并追加 `LINKSUB`；这两个变量中的多条来源使用**实际换行**分隔。
+
+| 配置 | 优先级，从高到低 |
+| --- | --- |
+| 节点来源 | 已保存的 KV `LINK.txt`（允许空值）→ 内置来源；无 KV 时使用 `LINK` 或内置来源，并追加 `LINKSUB`。 |
+| INI 规则 | `?config=` → KV `CONFIG.txt` → `SUBCONFIG` → 内置规则。 |
+| 下载方式 | `?ghproxy=` → KV `GHPROXY.txt` → `GH_PROXY` / `GHPROXY` → `worker`。 |
+| YAML 覆写 | `?override=` / `?ov=` → KV `OVERRIDE.txt` → `OVERRIDE` → 内置覆写。已保存的空值可禁用。 |
+
+当前内置来源：
+
+| 用途 | 默认值 |
+| --- | --- |
+| 未配置的节点来源 | `https://cfxr.eu.org/getSub` |
+| INI 规则配置 | [my.ini](https://raw.githubusercontent.com/xiaopowanyi/Base/refs/heads/main/my.ini) |
+| YAML 覆写 | [override.yaml](https://raw.githubusercontent.com/xiaopowanyi/Base/refs/heads/main/override.yaml) |
+
+这些远程资源由各自维护者更新。可在管理页替换为自己的来源，或将 `OVERRIDE` 设为 `none` 禁用默认覆写。
+
+## 环境变量
+
+`TOKEN` 用于管理员鉴权；其余变量按需设置。KV 是绑定项，名称为 `KV`。
+
+| 变量 | 默认 / 示例 | 说明 |
+| --- | --- | --- |
+| `TOKEN` | 必填，随机长字符串 | 主订阅与管理页凭证；未配置时，管理员入口关闭。 |
+| `GUESTTOKEN` / `GUEST` | 可选 | 访客订阅凭证，`GUESTTOKEN` 优先；未设置时从 `TOKEN` 派生，管理页提供对应链接。 |
+| `LINK` | 多行节点 / 订阅地址 | 无 KV 时使用的主来源。 |
+| `LINKSUB` | 多行远程订阅地址 | 无 KV 时追加到主来源。 |
+| `SUBCONFIG` | 内置 `my.ini` | INI 规则 URL 或文本。 |
+| `OVERRIDE` | 内置 `override.yaml` | YAML 覆写 URL 或文本；`none` 禁用。 |
+| `GHPROXY` / `GH_PROXY` | `worker` | 规则下载方式：`worker`、`direct` 或镜像前缀；`GH_PROXY` 优先。 |
+| `SUBNAME` | `CF-Workers-SUB` | 管理页名称与订阅文件名。 |
+| `SUBUPTIME` | `6` | 通过响应头告知客户端的更新间隔，单位小时；实际更新由客户端执行。 |
+| `SCV` | 默认关闭 | 设为字符串 `true` 时，为节点启用跳过证书验证。 |
+| `TGTOKEN` / `TGID` | 默认关闭 | 同时提供机器人令牌与接收方 ID 后，发送编辑 / 订阅访问通知。 |
+| `TG` | `0` | 设为 `1` 时额外通知异常访问，需要已配置 Telegram 参数。 |
+| `URL302` | 可选 HTTP / HTTPS 地址 | 未授权访问时重定向到指定地址。 |
+| `URL` | 可选 HTTP / HTTPS 地址 | 未设置 `URL302` 时，用于未授权访问的反向代理展示；两者均未设置时返回默认页面。 |
+
+## 常见问题
+
+**打开后显示默认 Nginx 页面，而不是管理页？**
+
+核对 `TOKEN`、访问路径和部署环境。管理页需要名为 `KV` 的绑定、管理员凭证，以及不带查询参数的浏览器访问。未授权请求默认也可能返回 HTTP 200，应结合页面内容判断。
+
+**已设置 `LINK`，为什么节点没有更新？**
+
+绑定 KV 后，以管理页保存的 `LINK.txt` 为准；请在管理页修改。无 KV 时，检查环境变量是否使用实际换行，并确认部署已应用新值。
+
+**MASQUE 导入成功，但客户端没有节点或无法连接？**
+
+先确认已依次点击“填入节点列表”和“保存所有配置”，再更新 `?clash` 订阅。核对 Mihomo 内核是否支持 MASQUE，以及端点、密钥、隧道地址、SNI 和传输协议；`?b64` 会排除 MASQUE。
+
+**规则、DNS 或 TUN 设置与预期不同？**
+
+检查当前 INI、覆写和配置优先级。内置覆写也可能改变最终配置，可临时使用 `?clash&override=none` 比较结果。远程内容刚更新时可追加 `&flush=1` 请求刷新缓存。
+
+**订阅更新慢，或者部分远程节点缺失？**
+
+检查上游订阅、规则与覆写地址是否可访问。请求会执行超时与回退，远程订阅失败时可能只汇聚成功的来源；Worker 日志可用于定位具体地址。
+
+## 开发与验证
+
+核心实现在 [_worker.js](./_worker.js)，测试位于 [test](./test)。建议使用 Node.js 22 或更新版本，无需安装项目依赖：
+
+```sh
+node --check _worker.js
+node --test
+```
+
+测试覆盖协议解析、Clash / Base64 输出、MASQUE 导入与弹窗交互、规则中继、覆写合并、KV 保存和权限边界。部分现有测试会读取远程资源，运行结果和耗时可能受网络影响。
+
+## 许可证
+
+[Apache License 2.0](./LICENSE)。
