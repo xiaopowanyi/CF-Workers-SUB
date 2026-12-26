@@ -219,6 +219,35 @@ test('usque JSON import produces separate QUIC/H2 endpoint links with normalized
     assert.equal(fewer.length, 1);
 });
 
+test('usque endpoints preserve explicit ports and leave bare IPv6 addresses intact', () => {
+    const config = makeUsqueConfig({
+        port: 2053, endpoint_v4: '192.0.2.1:8443', endpoint_v6: '[2001:db8::1]:443',
+        endpoint_h2_v4: 'warp.example.com', endpoint_h2_v6: '2001:db8::443'
+    });
+    const nodes = importMasqueConfig(JSON.stringify(config)).map(link => parseMasque(link));
+    assert.deepEqual(nodes.map(n => [n.server, n.port]), [
+        ['192.0.2.1', 8443], ['2001:db8::1', 443], ['warp.example.com', 2053], ['2001:db8::443', 2053]
+    ]);
+    const invalid = { ...config, endpoint_v4: '192.0.2.1:0', endpoint_v6: '[2001:db8::1]:65536',
+        endpoint_h2_v4: 'warp.example.com:abc', endpoint_h2_v6: '[2001:db8::1' };
+    assert.throws(() => importMasqueConfig(JSON.stringify(invalid)), /未找到有效 MASQUE/);
+});
+
+test('MASQUE imports indentless DNS sequences without losing subsequent fields or nodes', () => {
+    const yaml = [
+        'proxies:', '  - name: First', '    type: masque', '    server: warp.example.com', '    port: 443',
+        '    dns:', '    - 1.1.1.1', '    - 2606:4700:4700::1111',
+        '    sni: tunnel.example.com', '    network: h2', '    private-key: client',
+        '    public-key: server', '    ip: 172.16.0.2', proxyToClashYaml(parseMasque(makeUri()))
+    ].join('\n');
+    const nodes = importMasqueConfig(yaml).map(link => parseMasque(link));
+    assert.equal(nodes.length, 2);
+    assert.deepEqual(nodes[0].dns, ['1.1.1.1', '2606:4700:4700::1111']);
+    assert.equal(nodes[0].sni, 'tunnel.example.com');
+    assert.equal(nodes[0].network, 'h2');
+    assert.deepEqual(parseYaml(yaml).proxies[0].dns, nodes[0].dns);
+});
+
 test('Clash YAML import extracts only MASQUE nodes and retains their nested settings', () => {
     const first = parseMasque(makeUri({ 'smux.brutal-opts.up': '50', 'smux.enabled': 'false' }, 'first.example.com', 'Imported'));
     const second = parseMasque(makeUri({ network: 'h2' }, 'second.example.com', 'Imported'));
@@ -396,6 +425,28 @@ test('Admin dialog previews files and editable SNI/DNS without filling until the
     assert.equal(harness.dirtyCount, 1);
     assert.equal(elements.get('masqueImportDialog').open, false);
     assert.deepEqual(writes, []);
+});
+
+test('Dialog and existing links preserve apostrophes and quoted colons through Clash overrides', async () => {
+    const { context, elements } = await createMasqueDialogHarness();
+    await context.importMasqueFiles(usqueInput());
+    const name = `Bob's "A: WARP"`;
+    elements.get('masqueName').value = name;
+    context.insertMasqueLink();
+    const legacy = makeUri({}, 'other.example.com', "Tom's WARP");
+    const quoted = makeUri({}, 'quoted.example.com', "'A: WARP'");
+    const colon = makeUri({}, 'colon.example.com', 'A: WARP');
+    const env = {
+        TOKEN: 'admin', LINK: [elements.get('content').value, legacy, "'" + quoted + "', '" + colon + "'"].join('\n'),
+        SUBCONFIG: '[custom]\nruleset=Other,[]FINAL', OVERRIDE: 'mode: global'
+    };
+    const response = await worker.fetch(new Request('https://worker.example.com/admin?clash'), env);
+    const config = parseYaml(await response.text());
+    assert.equal(config.mode, 'global');
+    const names = ['Existing', name, "Tom's WARP", "'A: WARP'", 'A: WARP'];
+    assert.deepEqual(config.proxies.map(node => node.name), names);
+    const group = config['proxy-groups'].find(group => group.name === '节点选择');
+    for (const expected of names) assert.ok(group.proxies.includes(expected), expected);
 });
 
 test('Admin dialog rejects invalid edits, preserves advanced settings and clears stale imports', async () => {

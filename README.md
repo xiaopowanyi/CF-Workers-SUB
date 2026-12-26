@@ -118,8 +118,10 @@ https://subscription.example.com/your-subscription
 
 | 导入格式 | 处理方式 |
 | --- | --- |
-| usque JSON | 读取 `private_key`、`endpoint_pub_key`、`ipv4`、`ipv6`；按实际存在的 `endpoint_v4`、`endpoint_v6`、`endpoint_h2_v4`、`endpoint_h2_v6` 分别生成 QUIC / H2 节点。清理密钥 PEM 头尾与空白，端口缺省为 443，UDP 缺省为启用。 |
+| usque JSON | 读取 `private_key`、`endpoint_pub_key`、`ipv4`、`ipv6`；按实际存在的 `endpoint_v4`、`endpoint_v6`、`endpoint_h2_v4`、`endpoint_h2_v6` 分别生成 QUIC / H2 节点。清理密钥 PEM 头尾与空白，UDP 默认启用。 |
 | Clash / Stash YAML | 提取 `proxies` 中的 `type: masque` 节点，保留已支持的专用参数和嵌套设置；Stash 的 `network: h3` 转换为 Mihomo 的 `network: quic`。 |
+
+usque 端点可直接带端口，例如 `192.0.2.1:8443` 或 `[2001:db8::1]:8443`。导入时优先使用端点自带的端口，其次使用 JSON 的 `port` 字段，均未提供时使用 `443`。不带方括号的 IPv6 会按完整地址读取。
 
 文件已有的 SNI、DNS 会回填；未提供时，弹窗预填 `maps.google.com` 和 `1.1.1.1`，可修改或取消写入。`dns` 需要开启 `remote-dns-resolve` 才会生效。原文件预览隐藏密钥，生成的链接包含连接密钥，应按订阅凭证保管。
 

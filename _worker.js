@@ -939,12 +939,14 @@ function parseUsqueConfig(config, name) {
 		['endpoint_h2_v4', 'h2', 'H2 IPv4'],
 		['endpoint_h2_v6', 'h2', 'H2 IPv6']
 	]) {
-		if (typeof config[field] !== 'string' || !config[field].trim()) continue;
+		if (typeof config[field] !== 'string') continue;
+		const endpoint = parseHostPort(config[field].trim());
+		if (!endpoint) continue;
 		const proxy = readMasqueOptions({
 			name: (typeof config.name === 'string' ? config.name : name) + ' ' + label,
 			type: 'masque',
-			server: config[field].trim().replace(/^\[|\]$/g, ''),
-			port: config.port ?? 443
+			server: endpoint.host,
+			port: endpoint.port ?? config.port ?? 443
 		}, { ...options, network });
 		if (!proxy) continue;
 		const parsed = parseMasque(nodeToUri(proxy));
@@ -1255,8 +1257,17 @@ function parseCfipTarget(rawToken) {
 		label = token.slice(hashIdx + 1).trim();
 		hostPort = token.slice(0, hashIdx).trim();
 	}
-	if (!hostPort) return null;
+	const endpoint = parseHostPort(hostPort);
+	if (!endpoint) return null;
+	const { host } = endpoint;
+	const isValidHost = /^[0-9A-Za-z.-]+$/.test(host) && host.includes('.') && !host.includes('..');
+	const isValidIpv6 = host.includes(':') && /^[0-9A-Fa-f:]+$/.test(host);
+	return isValidHost || isValidIpv6 ? { ...endpoint, label } : null;
+}
 
+// 仅在 IPv6 使用方括号时才拆分端口，避免误读裸地址的最后一段。
+function parseHostPort(hostPort) {
+	if (!hostPort) return null;
 	let host = '';
 	let port = null;
 	if (hostPort.startsWith('[')) {
@@ -1277,12 +1288,9 @@ function parseCfipTarget(rawToken) {
 		}
 	}
 
-	if (!host) return null;
-	const isValidHost = /^[0-9A-Za-z.-]+$/.test(host) && host.includes('.') && !host.includes('..');
-	const isValidIpv6 = host.includes(':') && /^[0-9A-Fa-f:]+$/.test(host);
-	if (!isValidHost && !isValidIpv6) return null;
+	if (!host || /[\s/?#@\[\]]/.test(host)) return null;
 	if (port !== null && (Number.isNaN(port) || port < 1 || port > 65535)) return null;
-	return { host, port, label };
+	return { host, port };
 }
 
 function isCdnEligibleNode(node) {
@@ -2793,17 +2801,19 @@ export function generateBase64Config(nodes) {
 // 7. Clash YAML 覆写引擎 (Clash Party 规范深度合并)
 // ==========================================
 
-function splitKeyVal(line) {
+function splitKeyVal(line, listItem = false) {
 	let inSingle = false, inDouble = false;
 	for (let i = 0; i < line.length; i++) {
 		const ch = line[i];
+		if (inDouble && ch === '\\') { i++; continue; }
 		if (ch === "'" && !inDouble) inSingle = !inSingle;
 		else if (ch === '"' && !inSingle) inDouble = !inDouble;
 		else if (ch === ':' && !inSingle && !inDouble) {
+			if (listItem && i + 1 < line.length && !/\s/.test(line[i + 1])) continue;
 			return [line.slice(0, i).trim(), line.slice(i + 1).trim()];
 		}
 	}
-	return [line.trim(), ''];
+	return listItem ? null : [line.trim(), ''];
 }
 
 function parseYamlValue(val) {
@@ -2852,6 +2862,7 @@ export function parseYaml(yamlStr) {
 		let inSingle = false, inDouble = false, commentIdx = -1;
 		for (let j = 0; j < line.length; j++) {
 			const ch = line[j];
+			if (inDouble && ch === '\\') { j++; continue; }
 			if (ch === "'" && !inDouble) inSingle = !inSingle;
 			else if (ch === '"' && !inSingle) inDouble = !inDouble;
 			else if (ch === '#' && !inSingle && !inDouble) {
@@ -2870,6 +2881,12 @@ export function parseYaml(yamlStr) {
 
 	let cursor = 0;
 
+	// YAML 允许映射键与其列表的短横线同级，如 dns: 后紧接同缩进的 - 1.1.1.1。
+	function hasNestedValue(indent) {
+		const next = lines[cursor];
+		return next && (next.indent > indent || (next.indent === indent && /^-(?: |$)/.test(next.text)));
+	}
+
 	function parseBlock(currentIndent) {
 		if (cursor >= lines.length) return null;
 
@@ -2883,6 +2900,7 @@ export function parseYaml(yamlStr) {
 				const lineObj = lines[cursor];
 				cursor++;
 				const itemText = lineObj.text.slice(1).trim();
+				const pair = itemText.includes(':') ? splitKeyVal(itemText, true) : null;
 
 				if (!itemText) {
 					if (cursor < lines.length && lines[cursor].indent > listIndent) {
@@ -2890,8 +2908,8 @@ export function parseYaml(yamlStr) {
 					} else {
 						list.push(null);
 					}
-				} else if ((itemText.includes(': ') || itemText.endsWith(':')) && !itemText.startsWith('http://') && !itemText.startsWith('https://')) {
-					const [kRaw, vRaw] = splitKeyVal(itemText);
+				} else if (pair) {
+					const [kRaw, vRaw] = pair;
 					let k = kRaw;
 					if ((k.startsWith('"') && k.endsWith('"')) || (k.startsWith("'") && k.endsWith("'"))) {
 						k = k.slice(1, -1);
@@ -2915,7 +2933,7 @@ export function parseYaml(yamlStr) {
 						}
 						if (nvRaw) {
 							setConfigValue(obj, nk, parseYamlValue(nvRaw));
-						} else if (cursor < lines.length && lines[cursor].indent > nextLine.indent) {
+						} else if (hasNestedValue(nextLine.indent)) {
 							setConfigValue(obj, nk, parseBlock(lines[cursor].indent));
 						} else {
 							setConfigValue(obj, nk, null);
@@ -2945,7 +2963,7 @@ export function parseYaml(yamlStr) {
 			if (valStr) {
 				setConfigValue(map, key, parseYamlValue(valStr));
 			} else {
-				if (cursor < lines.length && lines[cursor].indent > mapIndent) {
+				if (hasNestedValue(mapIndent)) {
 					setConfigValue(map, key, parseBlock(lines[cursor].indent));
 				} else {
 					setConfigValue(map, key, null);
@@ -3031,14 +3049,11 @@ function formatYamlScalar(val) {
 	const str = String(val);
 	if (str === '') return '""';
 	if (str === 'true' || str === 'false' || str === 'null' || str === '~') return `"${str}"`;
-	if ((str.startsWith('"') && str.endsWith('"')) || (str.startsWith("'") && str.endsWith("'"))) {
-		return str;
-	}
+	if (str.startsWith('"') || str.startsWith("'") || /:(?:\s|$)/.test(str)) return JSON.stringify(str);
 	if (
 		/^[*&!%@`|>?[\]{},#~]/.test(str) ||
 		str.startsWith('-') ||
 		str.startsWith('+') ||
-		str.includes(': ') ||
 		str.includes('#') ||
 		str.startsWith(' ') ||
 		str.endsWith(' ') ||
@@ -3237,9 +3252,10 @@ async function parseTextLines(text) {
 			out.push(trimmed);
 			continue;
 		}
-		const parts = trimmed.replace(/[\t"'|]+/g, '\n').split('\n');
+		// 单引号可出现在 URI 名称中（encodeURIComponent 不转义它），只识别包裹链接的引号。
+		const parts = trimmed.split(/[\t"|]+|(?<=')[\s,]*(?='[a-z][a-z0-9+.-]*:\/\/)/i);
 		for (const part of parts) {
-			const cleanPart = part.trim();
+			const cleanPart = part.trim().replace(/^'(.*)'$/, '$1').trim();
 			if (cleanPart && !cleanPart.startsWith('#') && !cleanPart.startsWith('//')) {
 				out.push(cleanPart);
 			}
