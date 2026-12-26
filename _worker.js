@@ -71,6 +71,9 @@ const MAX_CACHE_ENTRIES = 150;
 const subConfigCache = new Map();
 const overrideConfigCache = new Map();
 const ruleMemoryCache = new Map();
+// 仅在当前 Worker 实例短暂保留已解析成功的来源；不写入 KV 或公共缓存。
+const subscriptionCache = new Map();
+const SUB_FALLBACK_MS = 30 * 60 * 1000;
 
 function setCacheWithLimit(map, key, value, maxItems = MAX_CACHE_ENTRIES) {
 	if (map.size >= maxItems) {
@@ -157,48 +160,28 @@ export default {
 			overrideConfigCache.clear();
 		}
 
-		// 解析当前生效的 SUBCONFIG (优先级: URL参数 ?config= > KV 中保存的 CONFIG.txt > 环境变量 SUBCONFIG > 默认 subConfig)
-		let currentSubConfig = url.searchParams.get('config');
-		if (!currentSubConfig && env.KV) {
-			currentSubConfig = await env.KV.get('CONFIG.txt');
+		if (request.method === 'POST' && !isAdminAuthorized) return new Response('Forbidden', { status: 403 });
+		let saved = {};
+		if (env.KV) {
+			try { saved = await readSettings(env.KV); }
+			catch { return new Response('读取配置失败，请稍后重试', { status: 503, headers: { 'Cache-Control': 'no-store' } }); }
+			if (request.method === 'POST') return saveSettings(request, env.KV, saved);
 		}
-		if (!currentSubConfig) {
-			currentSubConfig = env.SUBCONFIG || subConfig;
-		}
-
-		// 解析当前生效的 GHPROXY (优先级: URL参数 ?ghproxy= > KV 中保存的 GHPROXY.txt > 环境变量 GH_PROXY/GHPROXY > 默认 'worker')
-		let currentGhProxy = url.searchParams.get('ghproxy');
-		if (!currentGhProxy && env.KV) {
-			currentGhProxy = await env.KV.get('GHPROXY.txt');
-		}
-		if (!currentGhProxy) {
-			currentGhProxy = env.GH_PROXY || env.GHPROXY || 'worker';
-		}
-
-		// 解析当前生效的 OVERRIDE (优先级: URL参数 ?override= / ?ov= > KV 中保存的 OVERRIDE.txt > 环境变量 OVERRIDE > 默认 defaultOverride)
-		let currentOverride = url.searchParams.get('override') ?? url.searchParams.get('ov');
-		if (currentOverride === null && env.KV) {
-			currentOverride = await env.KV.get('OVERRIDE.txt');
-		}
-		if (currentOverride === null || currentOverride === undefined) {
-			currentOverride = (env.OVERRIDE !== undefined) ? env.OVERRIDE : DEFAULT_OVERRIDE;
-		}
+		// 临时参数只影响本次输出，不能写回持久配置。空覆写表示明确禁用。
+		const currentSubConfig = url.searchParams.get('config') || saved.subConfig || subConfig;
+		const currentGhProxy = url.searchParams.get('ghproxy') || saved.ghProxy || env.GH_PROXY || env.GHPROXY || 'worker';
+		const currentOverride = url.searchParams.get('override') ?? url.searchParams.get('ov') ?? saved.override ?? env.OVERRIDE ?? DEFAULT_OVERRIDE;
 
 		// 独立的局部 MainData 变量，彻底防止并发复用时内存泄漏和状态累加
 		let currentMainData = DEFAULT_MAIN_DATA;
 
 		// KV 管理页面与数据加载
 		if (env.KV) {
-			await 迁移地址列表(env, 'LINK.txt');
-			if (request.method === "POST") {
-				if (!isAdminAuthorized) return new Response("Forbidden", { status: 403 });
-				return await renderKVPage(request, env, 'LINK.txt', 访客订阅, currentSubConfig, currentGhProxy, currentOverride, mytoken, FileName);
-			}
 			if (isAdminAuthorized && userAgent.includes('mozilla') && !url.search && url.pathname !== '/sub') {
 				await sendMessage(`#编辑订阅 ${FileName}`, request.headers.get('CF-Connecting-IP'), `UA: ${userAgentHeader}\n域名: ${url.hostname}\n入口: ${url.pathname + url.search}`, BotToken, ChatID);
-				return await renderKVPage(request, env, 'LINK.txt', 访客订阅, currentSubConfig, currentGhProxy, currentOverride, mytoken, FileName);
+				return renderKVPage(request, env, saved.link ?? '', 访客订阅, currentSubConfig, currentGhProxy, currentOverride, mytoken, FileName);
 			} else {
-				currentMainData = (await env.KV.get('LINK.txt')) ?? currentMainData;
+				currentMainData = saved.link ?? currentMainData;
 			}
 		} else {
 			currentMainData = env.LINK || currentMainData;
@@ -232,37 +215,12 @@ export default {
 		}
 
 		// 拉取远程订阅
-		const remoteContents = await fetchSubscriptions(remoteSubUrls);
-		let allRawNodeLines = [...directNodes];
-		let clashParsedProxies = [];
-
-		for (const content of remoteContents) {
-			if (!content) continue;
-			if (content.includes('proxies:')) {
-				// 远程订阅返回了 Clash YAML 配置
-				const parsed = parseClashProxies(content);
-				clashParsedProxies.push(...parsed);
-			} else if (isValidBase64(content)) {
-				// 远程订阅返回了 Base64
-				try {
-					const decoded = base64Decode(content);
-					const lines = await parseTextLines(decoded);
-					allRawNodeLines.push(...lines);
-				} catch (e) {
-					console.error('Base64 decode error on remote sub:', e);
-				}
-			} else if (content.includes('://')) {
-				// 明文链接
-				const lines = await parseTextLines(content);
-				allRawNodeLines.push(...lines);
-			}
-		}
-
-		// 解析自建和明文节点 (严格按照节点填写的参数解析，不填充任意默认值)
-		const parsedDirectNodes = [];
-		for (const rawLine of allRawNodeLines) {
-			const node = parseNode(rawLine, envScv);
-			if (node) parsedDirectNodes.push(node);
+		const sources = await fetchSubscriptions([...new Set(remoteSubUrls)], envScv);
+		const parsedDirectNodes = directNodes.map(line => parseNode(line, envScv)).filter(Boolean);
+		const clashParsedProxies = [];
+		for (const source of sources) {
+			const target = source.yaml ? clashParsedProxies : parsedDirectNodes;
+			for (const node of source.nodes) target.push(node);
 		}
 
 		// 判断请求格式：只支持 clash 与 base64
@@ -277,8 +235,19 @@ export default {
 
 		// MASQUE 仅用于 Clash / Mihomo；先过滤再去重，避免改变其他订阅的节点名称。
 		const mergedNodes = [...parsedDirectNodes, ...clashParsedProxies];
-		if (envScv) for (const node of clashParsedProxies) node.skipCertVerify = true;
+		if (envScv) {
+			for (const node of mergedNodes) {
+				if (node.type === 'ss' || node.type === 'ssr') continue;
+				node.skipCertVerify = true;
+				if (outputFormat === 'base64') updateOriginalLink(node, false, true);
+			}
+		}
 		const allNodes = processNodes(outputFormat === 'clash' ? mergedNodes : mergedNodes.filter(node => node.type !== 'masque'));
+		if (!allNodes.length && sources.some(source => !source.nodes.length)) {
+			return new Response('远程订阅暂不可用，请保留原配置并稍后重试。', {
+				status: 503, headers: { 'Cache-Control': 'no-store', 'Retry-After': '300' }
+			});
+		}
 
 		// 应用 Cloudflare 优选 IP 扩展指令（同时作用于 Clash / Mihomo 与 Base64 / Loon 订阅）
 		applyCfipDirectives(allNodes, cfipDirectives);
@@ -296,6 +265,8 @@ export default {
 			"Profile-web-page-url": request.url.split('?')[0]
 		};
 
+		if (sources.some(source => source.stale)) responseHeaders['X-Subscription-Fallback'] = 'stale';
+		else if (sources.some(source => !source.nodes.length)) responseHeaders['X-Subscription-Fallback'] = 'partial';
 		if (!userAgent.includes('mozilla')) {
 			responseHeaders["Content-Disposition"] = `attachment; filename*=utf-8''${encodeURIComponent(FileName)}`;
 		}
@@ -366,8 +337,7 @@ export function base64Decode(str) {
 
 function isValidBase64(str) {
 	const clean = str.replace(/[\r\n\s]/g, '');
-	if (!clean || clean.length % 4 !== 0) return false;
-	return /^[A-Za-z0-9+/=]+$/.test(clean);
+	return clean.length % 4 !== 1 && /^[A-Za-z0-9+/_-]+={0,2}$/.test(clean);
 }
 
 function safeDecodeURIComponent(str) {
@@ -463,7 +433,7 @@ export function parseVless(rawUri, envScv = false) {
 		if (net === 'ws') {
 			proxy.wsOpts = {};
 			if (searchParams.get('path')) {
-				proxy.wsOpts.path = safeDecodeURIComponent(searchParams.get('path'));
+				proxy.wsOpts.path = searchParams.get('path');
 			}
 			if (searchParams.get('host')) {
 				proxy.wsOpts.headers = { Host: searchParams.get('host') };
@@ -538,7 +508,7 @@ export function parseTrojan(rawUri, envScv = false) {
 	const match = rawUri.match(/^trojan:\/\/([^@]+)@(\[[^\]]+\]|[^:?#]+):([0-9]+)(\?[^#]*)?(#.*)?$/i);
 	if (!match) return null;
 
-	const password = match[1];
+	const password = safeDecodeURIComponent(match[1]);
 	let server = match[2];
 	if (server.startsWith('[') && server.endsWith(']')) {
 		server = server.slice(1, -1);
@@ -576,7 +546,7 @@ export function parseTrojan(rawUri, envScv = false) {
 		if (net === 'ws') {
 			proxy.wsOpts = {};
 			if (searchParams.get('path')) {
-				proxy.wsOpts.path = safeDecodeURIComponent(searchParams.get('path'));
+				proxy.wsOpts.path = searchParams.get('path');
 			}
 			if (searchParams.get('host')) {
 				proxy.wsOpts.headers = { Host: searchParams.get('host') };
@@ -611,16 +581,18 @@ export function parseShadowsocks(rawUri) {
 	if (main.includes('@')) {
 		const atIdx = main.lastIndexOf('@');
 		let userInfo = main.slice(0, atIdx);
-		const serverPort = main.slice(atIdx + 1);
+		const serverPort = main.slice(atIdx + 1).replace(/\/$/, '');
 
-		try {
-			userInfo = base64Decode(userInfo);
-		} catch {}
+		const plain = userInfo.includes(':');
+		if (!plain) {
+			try { userInfo = base64Decode(userInfo); } catch { return null; }
+		}
 
 		const colonIdx = userInfo.indexOf(':');
 		if (colonIdx !== -1) {
 			cipher = userInfo.slice(0, colonIdx);
 			password = userInfo.slice(colonIdx + 1);
+			if (plain) password = safeDecodeURIComponent(password);
 		}
 
 		const spMatch = serverPort.match(/^(\[[^\]]+\]|[^:?#]+):([0-9]+)$/);
@@ -665,13 +637,16 @@ export function parseShadowsocks(rawUri) {
 	}
 
 	if (searchParams && searchParams.has('plugin')) {
-		const pluginStr = safeDecodeURIComponent(searchParams.get('plugin'));
+		const pluginStr = searchParams.get('plugin');
 		const parts = pluginStr.split(';');
-		proxy.plugin = parts[0];
+		proxy.plugin = parts[0] === 'obfs-local' ? 'obfs' : parts[0];
 		proxy.pluginOpts = {};
 		for (let i = 1; i < parts.length; i++) {
-			const [k, v] = parts[i].split('=');
-			if (k) proxy.pluginOpts[k] = v || true;
+			const [key, ...value] = parts[i].split('=');
+			let k = key;
+			if (proxy.plugin === 'obfs' && key === 'obfs') k = 'mode';
+			if (proxy.plugin === 'obfs' && key === 'obfs-host') k = 'host';
+			if (k) setConfigValue(proxy.pluginOpts, k, value.length ? value.join('=') : true);
 		}
 	}
 
@@ -734,7 +709,7 @@ export function parseHysteria2(rawUri) {
 	const match = clean.match(/^([^@]+)@(\[[^\]]+\]|[^:?#]+):([0-9, \-]+)(\?[^#]*)?(#.*)?$/i);
 	if (!match) return null;
 
-	const password = match[1];
+	const password = safeDecodeURIComponent(match[1]);
 	let server = match[2];
 	if (server.startsWith('[') && server.endsWith(']')) {
 		server = server.slice(1, -1);
@@ -776,7 +751,7 @@ export function parseTuic(rawUri) {
 	if (!match) return null;
 
 	const uuid = match[1];
-	const password = match[2];
+	const password = safeDecodeURIComponent(match[2]);
 	let server = match[3];
 	if (server.startsWith('[') && server.endsWith(']')) {
 		server = server.slice(1, -1);
@@ -1010,8 +985,11 @@ export function parseNode(line, envScv = false) {
 	if (lower.startsWith('trojan://')) return parseTrojan(str, envScv);
 	if (lower.startsWith('ss://')) return parseShadowsocks(str);
 	if (lower.startsWith('ssr://')) return parseShadowsocksR(str);
-	if (lower.startsWith('hysteria2://') || lower.startsWith('hy2://')) return parseHysteria2(str);
-	if (lower.startsWith('tuic://')) return parseTuic(str);
+	if (lower.startsWith('hysteria2://') || lower.startsWith('hy2://') || lower.startsWith('tuic://')) {
+		const node = lower.startsWith('tuic://') ? parseTuic(str) : parseHysteria2(str);
+		if (node && envScv) node.skipCertVerify = true;
+		return node;
+	}
 	if (lower.startsWith('masque://')) return parseMasque(str, envScv);
 
 	return null;
@@ -1055,13 +1033,15 @@ export function nodeToUri(node) {
 			scy: node.cipher || "auto",
 			net: node.network || "tcp",
 			type: "none",
-			host: node.wsOpts?.headers?.Host || node.sni || "",
-			path: node.wsOpts?.path || "",
+			host: node.wsOpts?.headers?.Host || node.h2Opts?.host?.[0] || node.sni || "",
+			path: node.grpcOpts?.serviceName || node.wsOpts?.path || node.h2Opts?.path || "",
 			tls: node.tls ? "tls" : "",
 			sni: node.sni || "",
 			fp: node.clientFingerprint || ""
 		};
 		if (Array.isArray(node.alpn) && node.alpn.length > 0) vmessObj.alpn = node.alpn.join(',');
+		if (node.udp !== undefined) vmessObj.udp = node.udp;
+		if (node.skipCertVerify) vmessObj.skipCertVerify = true;
 		return `vmess://${base64Encode(JSON.stringify(vmessObj))}`;
 	}
 
@@ -1106,8 +1086,20 @@ export function nodeToUri(node) {
 	}
 
 	if (node.type === 'ss') {
-		const userInfo = base64Encode(`${node.cipher}:${node.password}`);
-		return `ss://${userInfo}@${host}:${node.port}#${encodeURIComponent(node.name)}`;
+		const userInfo = base64Encode(`${node.cipher}:${node.password}`).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+		const params = new URLSearchParams();
+		if (node.plugin) {
+			const obfs = node.plugin === 'obfs';
+			const parts = [obfs ? 'obfs-local' : node.plugin];
+			for (const [key, value] of Object.entries(node.pluginOpts || {})) {
+				const k = obfs && key === 'mode' ? 'obfs' : obfs && key === 'host' ? 'obfs-host' : key;
+				if (value !== false) parts.push(value === true ? k : k + '=' + value);
+			}
+			params.set('plugin', parts.join(';'));
+		}
+		if (node.udp !== undefined) params.set('udp', node.udp ? '1' : '0');
+		const query = params.size ? '/?' + params : '';
+		return `ss://${userInfo}@${host}:${node.port}${query}#${encodeURIComponent(node.name)}`;
 	}
 
 	if (node.type === 'ssr') {
@@ -1130,7 +1122,7 @@ export function nodeToUri(node) {
 			params.set('obfs', node.obfs);
 			if (node.obfsPassword) params.set('obfs-password', node.obfsPassword);
 		}
-		return `hysteria2://${encodeURIComponent(node.password)}@${host}:${node.port}?${params.toString()}#${encodeURIComponent(node.name)}`;
+		return `hysteria2://${encodeURIComponent(node.password)}@${host}:${node.ports || node.port}?${params.toString()}#${encodeURIComponent(node.name)}`;
 	}
 
 	if (node.type === 'tuic') {
@@ -1141,10 +1133,39 @@ export function nodeToUri(node) {
 		if (node.congestionController) params.set('congestion_controller', node.congestionController);
 		if (node.udpRelayMode) params.set('udp_relay_mode', node.udpRelayMode);
 		const query = params.toString() ? `?${params.toString()}` : '';
-		return `tuic://${node.uuid || ''}:${node.password || ''}@${host}:${node.port}${query}#${encodeURIComponent(node.name || '')}`;
+		return `tuic://${node.uuid || ''}:${encodeURIComponent(node.password || '')}@${host}:${node.port}${query}#${encodeURIComponent(node.name || '')}`;
 	}
 
 	return '';
+}
+
+// 只修改需要同步的名称或证书开关，保留客户端专有的扩展参数。
+function updateOriginalLink(node, rename, scv) {
+	if (!node.rawUri || node.type === 'masque') return;
+	if (node.type === 'vmess') {
+		const data = JSON.parse(base64Decode(node.rawUri.slice(8)));
+		if (rename) data.ps = node.name;
+		if (scv) data.skipCertVerify = true;
+		node.rawUri = 'vmess://' + base64Encode(JSON.stringify(data));
+	} else if (node.type === 'ssr') {
+		const [main, query] = base64Decode(node.rawUri.slice(6)).split('/?');
+		const params = new URLSearchParams(query);
+		params.set('remarks', base64Encode(node.name));
+		node.rawUri = 'ssr://' + base64Encode(main + '/?' + params);
+	} else {
+		const hash = node.rawUri.indexOf('#');
+		let base = hash < 0 ? node.rawUri : node.rawUri.slice(0, hash);
+		const fragment = hash < 0 ? '' : node.rawUri.slice(hash);
+		if (scv) {
+			const key = node.type === 'tuic' ? 'allow_insecure' : node.type === 'hysteria2' ? 'insecure' : 'allowInsecure';
+			const query = base.indexOf('?');
+			const params = new URLSearchParams(query < 0 ? '' : base.slice(query + 1));
+			if (params.has('insecure')) params.set('insecure', '1');
+			params.set(key, '1');
+			base = (query < 0 ? base : base.slice(0, query)) + '?' + params;
+		}
+		node.rawUri = base + (rename ? '#' + encodeURIComponent(node.name) : fragment);
+	}
 }
 
 export function processNodes(rawNodes) {
@@ -1170,6 +1191,7 @@ export function processNodes(rawNodes) {
 		nameCounts.set(baseName, count);
 		usedNames.add(name);
 		node.name = name;
+		if (name !== originalName) updateOriginalLink(node, true, false);
 		unique.push(node);
 	}
 	return unique;
@@ -1632,10 +1654,11 @@ function parseInlineClashProxy(line) {
 }
 
 function mapDictToProxy(dict) {
-	if (!dict.server || !dict.type) return null;
+	if (!dict || typeof dict.server !== 'string' || !dict.server || typeof dict.type !== 'string') return null;
 	const type = dict.type.toLowerCase();
 	const port = parseInt(dict.port, 10);
-	const name = dict.name || `${dict.server}:${port}`;
+	if (!(port > 0 && port <= 65535)) return null;
+	const name = String(dict.name || `${dict.server}:${port}`);
 
 	const proxy = {
 		name,
@@ -1692,8 +1715,19 @@ function mapDictToProxy(dict) {
 		proxy.password = dict.password;
 		proxy.plugin = dict.plugin;
 		proxy.pluginOpts = dict['plugin-opts'];
+	} else if (type === 'ssr') {
+		proxy.cipher = dict.cipher;
+		proxy.password = dict.password;
+		proxy.protocol = dict.protocol;
+		proxy.protocolParam = dict['protocol-param'];
+		proxy.obfs = dict.obfs;
+		proxy.obfsParam = dict['obfs-param'];
 	} else if (type === 'hysteria2') {
 		proxy.password = dict.password;
+		if (dict.ports) {
+			const ports = String(dict.ports).replace(/\s+/g, '');
+			if (/^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$/.test(ports)) proxy.ports = ports;
+		}
 		proxy.obfs = dict.obfs;
 		proxy.obfsPassword = dict['obfs-password'];
 	} else if (type === 'tuic') {
@@ -1701,7 +1735,7 @@ function mapDictToProxy(dict) {
 		proxy.password = dict.password;
 		if (dict['congestion-controller']) proxy.congestionController = dict['congestion-controller'];
 		if (dict['udp-relay-mode']) proxy.udpRelayMode = dict['udp-relay-mode'];
-	}
+	} else return null;
 
 	if (dict['ws-opts']) {
 		proxy.wsOpts = {
@@ -1727,6 +1761,7 @@ export function parseSubConfig(iniText) {
 	const lines = iniText.split(/\r?\n/);
 	const rulesets = [];
 	const directRules = [];
+	const ruleOrder = []; // 远程规则按下标引用，内联规则保留原文。
 	const customGroups = [];
 
 	for (let line of lines) {
@@ -1739,11 +1774,12 @@ export function parseSubConfig(iniText) {
 			if (parts.length >= 2) {
 				const group = parts[0].trim();
 				const target = parts[1].trim();
+				if (!group || !target) continue;
 
 				// 1. 如果以 [] 开头，是 subconverter 的内置直连规则，不是远程 rule-provider URL
 				if (target.startsWith('[]')) {
 					const ruleType = target.slice(2).trim();
-					if (ruleType.toUpperCase() === 'FINAL') {
+					if (['FINAL', 'MATCH'].includes(ruleType.toUpperCase())) {
 						directRules.push(`MATCH,${group}`);
 					} else if (ruleType.toUpperCase() === 'GEOIP') {
 						const param = parts[2] ? parts[2].trim() : 'CN';
@@ -1765,12 +1801,15 @@ export function parseSubConfig(iniText) {
 
 						const interval = parseInt(parts[2] || '86400', 10);
 						rulesets.push({ group, url: rawUrl, interval, behavior });
+						ruleOrder.push(rulesets.length - 1);
+						continue;
 					} else {
 						// 3. 直接规则定义，如 ruleset=Group,DOMAIN-SUFFIX,example.com
 						const rest = parts.slice(1).map(p => p.trim()).join(',');
 						directRules.push(`${rest},${group}`);
 					}
 				}
+				ruleOrder.push(directRules[directRules.length - 1]);
 			}
 		} else if (line.toLowerCase().startsWith('custom_proxy_group=')) {
 			const val = line.slice(19).trim();
@@ -1778,7 +1817,7 @@ export function parseSubConfig(iniText) {
 		}
 	}
 
-	return { rulesets, directRules, customGroups };
+	return { rulesets, directRules, customGroups, ruleOrder };
 }
 
 // ==========================================
@@ -1929,6 +1968,21 @@ export function getRequestHeadersForUrl(url) {
 	return headers;
 }
 
+function looksLikeHtml(text) {
+	return /^\s*(?:<!doctype\s+html|<(?:html|head|body|title|script|div|h1)\b)/im.test(text);
+}
+
+function validRuleList(text) {
+	if (/^payload\s*:\s*\[.+\]/m.test(text)) return true;
+	const lines = text.split(/\r?\n/);
+	return lines.some(line => {
+		const rule = line.trim().replace(/^-\s+/, '').replace(/^['"]|['"]$/g, '');
+		if (!rule || /^(?:#|;|\/\/|payload\s*:)/.test(rule)) return false;
+		return /^[A-Z][A-Z0-9-]*\s*,.+/i.test(rule) ||
+			/^(?:[+*.\w-]+\.[\w-]+|[0-9a-f]*:[0-9a-f:]+)(?:\/\d+)?(?:\s+#.*)?$/i.test(rule);
+	});
+}
+
 async function fetchTextWithTimeout(url, timeoutMs) {
 	const controller = new AbortController();
 	const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -1938,7 +1992,8 @@ async function fetchTextWithTimeout(url, timeoutMs) {
 			await response.body?.cancel();
 			return '';
 		}
-		return await response.text();
+		const text = await response.text();
+		return looksLikeHtml(text) || /text\/html/i.test(response.headers?.get('Content-Type') || '') ? '' : text;
 	} finally {
 		clearTimeout(timeout);
 	}
@@ -1959,7 +2014,8 @@ export async function handleRuleProxyRequest(request, targetUrl, env = {}) {
 
 	const now = Date.now();
 	const cacheId = `${targetFormat}:${cleanUrl}`;
-	const cacheKey = new Request(`${cleanUrl}${cleanUrl.includes('?') ? '&' : '?'}cf_fmt=${targetFormat}`, { method: 'GET' });
+	// 新版只复用经过内容检查的缓存，避免旧版缓存的错误页面继续生效。
+	const cacheKey = new Request(`${cleanUrl}${cleanUrl.includes('?') ? '&' : '?'}cf_fmt=${targetFormat}&cf_rules_v=2`, { method: 'GET' });
 
 	const reqCacheControl = (request.headers && request.headers.get('cache-control')) || '';
 	const reqPragma = (request.headers && request.headers.get('pragma')) || '';
@@ -2018,7 +2074,7 @@ export async function handleRuleProxyRequest(request, targetUrl, env = {}) {
 				? `${cand}${cand.includes('?') ? '&' : '?'}_t=${now}`
 				: cand;
 			const rawBody = await fetchTextWithTimeout(fetchUrl, 4000);
-			if (rawBody && rawBody.trim().length > 0) {
+			if (rawBody && validRuleList(rawBody)) {
 				// 依据目标格式对规则内容进行规范化适配
 				const processedText = targetFormat === 'text'
 					? cleanTextRuleList(rawBody)
@@ -2129,6 +2185,7 @@ export async function loadSubConfig(url, ghProxy = 'worker') {
 				const text = await fetchTextWithTimeout(cand, 3500);
 				if (text && text.trim().length > 0) {
 					const parsed = parseSubConfig(text);
+					if (!parsed.rulesets.length && !parsed.directRules.length && !parsed.customGroups.length) continue;
 					setCacheWithLimit(subConfigCache, cleanSource, { parsed, time: now }, MAX_CACHE_ENTRIES);
 					return parsed;
 				}
@@ -2463,6 +2520,27 @@ export function extractRuleProviderName(url, idx, seenNames) {
 }
 
 export function generateClashConfig(nodes, subName = 'CF-Workers-SUB', subConfigParsed = null, ghProxy = 'worker', workerRuleBase = '') {
+	const builtins = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE']);
+	const parsedCustom = (subConfigParsed?.customGroups || []).map(parseCustomProxyGroup)
+		.filter(g => g?.name && !builtins.has(g.name));
+	// Mihomo 的节点和策略组共用名称。仅在 Clash 输出中为冲突节点分配新名称。
+	const reserved = new Set([...builtins, ...parsedCustom.map(g => g.name)]);
+	if (!parsedCustom.length) {
+		for (const name of ['节点选择', '♻️ 自动选择', '🔯 故障转移', '🐟 漏网之鱼']) reserved.add(name);
+	}
+	const occupied = new Set([...reserved, ...nodes.map(n => n.name)]);
+	const renamed = new Map();
+	for (const { name } of nodes) {
+		if (!reserved.has(name)) continue;
+		let count = 2;
+		while (occupied.has(name + ' ' + count)) count++;
+		const replacement = name + ' ' + count;
+		renamed.set(name, replacement);
+		occupied.add(replacement);
+	}
+	if (renamed.size) nodes = nodes.map(n => ({
+		...n, name: renamed.get(n.name) ?? n.name, dialerProxy: renamed.get(n.dialerProxy) ?? n.dialerProxy
+	}));
 	const proxyNames = nodes.map(n => n.name);
 
 	let yaml = `# ${subName} Clash / Mihomo Configuration
@@ -2513,13 +2591,13 @@ proxies:
 	}
 
 	const builtGroups = [];
+	for (const name of [...builtins, ...proxyNames]) neededGroups.delete(name);
 
-	if (subConfigParsed?.customGroups && subConfigParsed.customGroups.length > 0) {
-		const parsedCustom = subConfigParsed.customGroups
-			.map(parseCustomProxyGroup)
-			.filter(Boolean);
-
+	if (parsedCustom.length) {
+		const existingNames = new Set();
 		for (const cg of parsedCustom) {
+			if (existingNames.has(cg.name)) continue;
+			existingNames.add(cg.name);
 			const proxies = [];
 			for (const r of cg.rules) {
 				if (r.startsWith('[]')) {
@@ -2551,13 +2629,13 @@ proxies:
 		}
 
 		// 补充在 ruleset 中出现但 custom_proxy_group 未定义的策略组
-		const existingNames = new Set(builtGroups.map(g => g.name));
+		const primary = existingNames.has('节点选择') ? '节点选择' : builtGroups[0]?.name;
 		for (const g of neededGroups) {
 			if (existingNames.has(g) || g === 'DIRECT' || g === 'REJECT') continue;
 			const matchedNodes = matchNodesByRegion(nodes, g);
 			const proxies = matchedNodes.length > 0
-				? [...matchedNodes.map(n => n.name), "节点选择", "DIRECT"]
-				: ["节点选择", "DIRECT", ...proxyNames];
+				? [...matchedNodes.map(n => n.name), primary, "DIRECT"]
+				: [primary, "DIRECT", ...proxyNames];
 			builtGroups.push({
 				name: g,
 				type: 'select',
@@ -2569,7 +2647,7 @@ proxies:
 		// 默认策略组（严格单向 DAG 拓扑无环，杜绝策略组相互嵌套）
 		const regionGroups = [];
 		for (const g of neededGroups) {
-			if (g !== '节点选择' && g !== '全球直连' && g !== '全球拦截' && g !== '应用净化' && g !== 'DIRECT' && g !== 'REJECT' && g !== '🐟 漏网之鱼' && g !== '漏网之鱼') {
+			if (!reserved.has(g) && !['全球直连', '全球拦截', '应用净化', '漏网之鱼'].includes(g)) {
 				regionGroups.push(g);
 			}
 		}
@@ -2635,16 +2713,16 @@ proxies:
 			});
 		}
 
-		const finalName = neededGroups.has('漏网之鱼') ? '漏网之鱼' : '🐟 漏网之鱼';
-		builtGroups.push({
-			name: finalName,
-			type: "select",
-			proxies: ["节点选择", "DIRECT"]
-		});
+		const finalNames = ['漏网之鱼', '🐟 漏网之鱼'].filter(name => neededGroups.has(name));
+		if (!finalNames.length) finalNames.push('🐟 漏网之鱼');
+		for (const name of finalNames) builtGroups.push({ name, type: 'select', proxies: ['节点选择', 'DIRECT'] });
 	}
 
 	const realNodeNames = new Set(nodes.map(n => n.name));
 	const groupMap = new Map(builtGroups.map(g => [g.name, g]));
+	for (const g of builtGroups) {
+		g.proxies = g.proxies.filter(name => builtins.has(name) || realNodeNames.has(name) || groupMap.has(name));
+	}
 
 	function hasRealProxies(groupName, visited = new Set()) {
 		if (visited.has(groupName)) return false;
@@ -2755,18 +2833,16 @@ proxies:
 
 	// 6. 分流规则
 	yaml += `\nrules:\n`;
-	if (providerEntries.length > 0) {
-		providerEntries.forEach(p => {
+	const order = subConfigParsed?.ruleOrder ?? [...providerEntries.keys(), ...directRules];
+	const matchDirectRules = [];
+	for (const entry of order) {
+		if (typeof entry === 'number') {
+			const p = providerEntries[entry];
 			yaml += `  - RULE-SET,${p.name},${p.group}\n`;
-		});
-	}
-
-	const nonMatchDirectRules = directRules.filter(r => !r.startsWith('MATCH'));
-	const matchDirectRules = directRules.filter(r => r.startsWith('MATCH'));
-
-	if (nonMatchDirectRules.length > 0) {
-		for (const dr of nonMatchDirectRules) {
-			yaml += `  - ${dr}\n`;
+		} else if (entry.startsWith('MATCH,')) {
+			matchDirectRules.push(entry);
+		} else {
+			yaml += `  - ${entry}\n`;
 		}
 	}
 
@@ -2781,7 +2857,8 @@ proxies:
 			yaml += `  - ${mr}\n`;
 		}
 	} else {
-		const finalGroup = neededGroups.has('漏网之鱼') ? '漏网之鱼' : (neededGroups.has('🐟 漏网之鱼') ? '🐟 漏网之鱼' : '节点选择');
+		const finalGroup = ['漏网之鱼', '🐟 漏网之鱼', '节点选择'].find(name => groupMap.has(name) && (name === '节点选择' || neededGroups.has(name)))
+			|| builtGroups[0]?.name || 'DIRECT';
 		yaml += `  - MATCH,${finalGroup}\n`;
 	}
 
@@ -3223,7 +3300,7 @@ export async function loadOverrideConfig(source, ghProxy = 'worker') {
 		for (const cand of candidates) {
 			try {
 				const text = await fetchTextWithTimeout(cand, 3500);
-				if (text && text.trim().length > 0) {
+				if (text && /^\s*['"]?[\w+.-]+[!+]?['"]?\s*:(?:\s|$)/m.test(text)) {
 					setCacheWithLimit(overrideConfigCache, cleanSource, { text, time: now }, MAX_CACHE_ENTRIES);
 					return text;
 				}
@@ -3264,7 +3341,15 @@ async function parseTextLines(text) {
 	return out;
 }
 
-async function fetchSubscriptions(subUrls) {
+async function parseSubscription(content, envScv) {
+	if (!content || looksLikeHtml(content)) return { nodes: [] };
+	if (isValidBase64(content)) content = base64Decode(content);
+	if (/^proxies\s*:/m.test(content)) return { yaml: true, nodes: parseClashProxies(content) };
+	const lines = await parseTextLines(content);
+	return { nodes: lines.map(line => parseNode(line, envScv)).filter(n => n?.server && n.port) };
+}
+
+async function fetchSubscriptions(subUrls, envScv) {
 	if (!subUrls || subUrls.length === 0) return [];
 	const controller = new AbortController();
 	const timeout = setTimeout(() => controller.abort(), 4000);
@@ -3276,12 +3361,29 @@ async function fetchSubscriptions(subUrls) {
 					headers: getRequestHeadersForUrl(url),
 					signal: controller.signal
 				});
-				if (!res.ok) return '';
-				return await res.text();
-			} catch (e) {
-				console.error(`Fetch sub error: ${url}`, e);
-				return '';
+				if (res.ok) {
+					const content = await res.text();
+					const source = await parseSubscription(content, envScv);
+					if (source.nodes.length) {
+						subscriptionCache.delete(url);
+						if (content.length <= 256 * 1024) {
+							setCacheWithLimit(subscriptionCache, url, { content, time: Date.now() }, 12);
+						}
+						return source;
+					}
+				} else if (res.status >= 400 && res.status < 500 && ![408, 429].includes(res.status)) {
+					subscriptionCache.delete(url);
+					return { nodes: [] };
+				}
+			} catch {
+				console.warn('Remote subscription download or parsing failed');
 			}
+			const cached = subscriptionCache.get(url);
+			if (cached && Date.now() - cached.time < SUB_FALLBACK_MS) {
+				return { ...await parseSubscription(cached.content, envScv), stale: true };
+			}
+			subscriptionCache.delete(url);
+			return { nodes: [] };
 		});
 		return await Promise.all(promises);
 	} finally {
@@ -3514,17 +3616,50 @@ Commercial support is available at <a href="http://nginx.com/">nginx.com</a>.</p
 </html>`;
 }
 
-async function 迁移地址列表(env, txt = 'LINK.txt') {
-	try {
-		const 旧数据 = await env.KV.get(`/${txt}`);
-		const 新数据 = await env.KV.get(txt);
-		if (旧数据 && (新数据 === null || 新数据 === undefined)) {
-			await env.KV.put(txt, 旧数据);
-			await env.KV.delete(`/${txt}`);
-			return true;
+const SETTINGS_PATH = 'settings.v1.json';
+const SETTINGS_FIELDS = ['link', 'subConfig', 'ghProxy', 'override'];
+
+function validSettings(data) {
+	return isObject(data) && SETTINGS_FIELDS.every(key => !Object.hasOwn(data, key) || typeof data[key] === 'string');
+}
+
+async function readSettings(kv) {
+	const snapshot = await kv.get(SETTINGS_PATH);
+	if (snapshot != null) {
+		const saved = JSON.parse(snapshot);
+		if (!validSettings(saved)) throw new Error('Invalid saved settings');
+		return saved;
+	}
+	// 首次成功保存前只读旧键，保留管理员主动保存的空列表和空覆写。
+	const [link, subConfig, ghProxy, override] = await Promise.all(
+		['LINK.txt', 'CONFIG.txt', 'GHPROXY.txt', 'OVERRIDE.txt'].map(key => kv.get(key))
+	);
+	return {
+		link: link ?? await kv.get('/LINK.txt') ?? undefined,
+		subConfig: subConfig ?? undefined, ghProxy: ghProxy ?? undefined, override: override ?? undefined
+	};
+}
+
+async function saveSettings(request, kv, saved) {
+	const body = await request.text();
+	let data = { link: body };
+	if (request.headers.get('Content-Type')?.toLowerCase().includes('application/json') || body.trimStart().startsWith('{')) {
+		try { data = JSON.parse(body); }
+		catch { return new Response('配置 JSON 格式无效', { status: 400 }); }
+		if (!validSettings(data) || !SETTINGS_FIELDS.some(key => Object.hasOwn(data, key))) {
+			return new Response('请提供有效的配置字段，值必须是字符串', { status: 400 });
 		}
-	} catch {}
-	return false;
+	}
+	const next = { ...saved };
+	for (const key of SETTINGS_FIELDS) {
+		if (Object.hasOwn(data, key)) next[key] = key === 'link' ? data[key] : data[key].trim();
+	}
+	try {
+		await kv.put(SETTINGS_PATH, JSON.stringify(next));
+		return new Response('保存成功', { headers: { 'Cache-Control': 'no-store' } });
+	} catch {
+		return new Response('保存失败，请稍后重试', { status: 500 });
+	}
 }
 
 // ==========================================
@@ -3540,43 +3675,10 @@ function serializeForScript(value) {
 	return JSON.stringify(value).replace(/[<>&\u2028\u2029]/g, character => '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0'));
 }
 
-async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubConfig, currentGhProxy = 'worker', currentOverride = '', currentToken = '', subName = '') {
+function renderKVPage(request, env, content, guest, currentSubConfig, currentGhProxy = 'worker', currentOverride = '', currentToken = '', subName = '') {
 	const url = new URL(request.url);
 	const mytoken = currentToken || env.TOKEN || '';
 	const FileName = subName || env.SUBNAME || DEFAULT_FILENAME;
-
-	if (request.method === "POST") {
-		if (!env.KV) return new Response("未绑定 KV 命名空间", { status: 400 });
-		try {
-			const body = await request.text();
-			if (request.headers.get('Content-Type')?.toLowerCase().includes('application/json') || body.trimStart().startsWith('{')) {
-				let data;
-				try { data = JSON.parse(body); }
-				catch { return new Response('配置 JSON 格式无效', { status: 400 }); }
-				const fields = [['link', txt], ['subConfig', 'CONFIG.txt'], ['ghProxy', 'GHPROXY.txt'], ['override', 'OVERRIDE.txt']];
-				if (!isObject(data) || fields.some(([key]) => Object.hasOwn(data, key) && typeof data[key] !== 'string')) {
-					return new Response('配置字段必须是字符串', { status: 400 });
-				}
-				for (const [key, storageKey] of fields) {
-					if (Object.hasOwn(data, key)) await env.KV.put(storageKey, key === 'link' ? data[key] : data[key].trim());
-				}
-				return new Response('保存成功', { headers: { 'Cache-Control': 'no-store' } });
-			}
-			await env.KV.put(txt, body);
-			return new Response("保存成功");
-		} catch (error) {
-			return new Response("保存失败: " + error.message, { status: 500 });
-		}
-	}
-
-	let content = '';
-	if (env.KV) {
-		try {
-			content = await env.KV.get(txt) || '';
-		} catch (error) {
-			content = '读取数据时发生错误: ' + error.message;
-		}
-	}
 
 	const adminAutoUrl = `${url.origin}/${encodeURIComponent(mytoken)}`;
 	const adminClashUrl = adminAutoUrl + '?clash';
@@ -3957,6 +4059,7 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 			outline: none;
 			transition: all 0.15s;
 		}
+		textarea.input-text { resize: vertical; line-height: 1.5; min-width: 0; }
 		.input-text:focus, .input-select:focus {
 			border-color: var(--primary);
 			box-shadow: 0 0 0 3px var(--primary-light);
@@ -4572,7 +4675,7 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 		<div class="config-grid">
 			<section class="card config-card" aria-labelledby="rulesTitle">
 				<div class="card-header"><div class="section-title-group"><span class="section-icon">${pageIcon('settings')}</span><div><h3 class="card-title" id="rulesTitle" title="Clash 规则转换配置 (SUBCONFIG)">分流规则</h3><p class="card-subtitle">规则集与策略组</p></div></div><span class="config-step">01</span></div>
-				<div class="form-group"><label class="form-label" for="subConfigInput">规则配置链接</label><input type="text" id="subConfigInput" class="input-text" value="${escapeHtml(currentSubConfig)}" placeholder="输入 .ini 配置链接" /></div>
+				<div class="form-group"><label class="form-label" for="subConfigInput">规则链接或 INI 文本</label><textarea rows="2" id="subConfigInput" class="input-text" spellcheck="false" placeholder="输入 .ini 链接或粘贴规则">${escapeHtml(currentSubConfig)}</textarea></div>
 				<div class="form-group"><label class="form-label" for="subConfigPreset">快速选择预设</label><select class="input-select" id="subConfigPreset" onchange="applyPreset(this.value)">
 					<option value="">选择常用规则集…</option>
 					<option value="https://raw.githubusercontent.com/xiaopowanyi/Base/refs/heads/main/my.ini">个人配置 · my.ini</option>
@@ -4600,7 +4703,7 @@ async function renderKVPage(request, env, txt = 'LINK.txt', guest, currentSubCon
 
 			<section class="card config-card" aria-labelledby="overrideTitle">
 				<div class="card-header"><div class="section-title-group"><span class="section-icon">${pageIcon('layers')}</span><div><h3 class="card-title" id="overrideTitle" title="Clash YAML 覆写配置 (OVERRIDE)">YAML 覆写</h3><p class="card-subtitle">统一定制客户端配置</p></div></div><span class="config-step">03</span></div>
-				<div class="form-group"><label class="form-label" for="overrideInput">覆写配置链接</label><input type="text" id="overrideInput" class="input-text" value="${escapeHtml(currentOverride || '')}" placeholder="输入 YAML 链接，留空禁用" /></div>
+				<div class="form-group"><label class="form-label" for="overrideInput">覆写链接或 YAML 文本</label><textarea rows="2" id="overrideInput" class="input-text" spellcheck="false" placeholder="输入 YAML 链接或粘贴配置，留空禁用">${escapeHtml(currentOverride || '')}</textarea></div>
 				<div class="form-group"><label class="form-label" for="overridePreset">快速选择预设</label><select class="input-select" id="overridePreset" onchange="applyOverridePreset(this.value)">
 					<option value="">选择覆写配置…</option>
 					<option value="https://raw.githubusercontent.com/xiaopowanyi/Base/refs/heads/main/override.yaml">个人配置 · DNS / TUN / 分流</option>
@@ -5246,6 +5349,12 @@ function onGhProxySelectChange(val) {
 })();
 
 let editRevision = 0;
+let savedRevision = 0;
+window.addEventListener('beforeunload', event => {
+	if (editRevision === savedRevision) return;
+	event.preventDefault();
+	event.returnValue = true;
+});
 function markDirty() {
 	editRevision++;
 	const statusElem = document.getElementById('saveStatus');
@@ -5284,9 +5393,10 @@ function saveData() {
 		method: 'POST',
 		body: JSON.stringify(payload),
 		headers: { 'Content-Type': 'application/json' }
-	}).then(res => {
-		if (res.ok) {
-			showToast('🎉 保存成功！订阅已即时生效');
+	}).then(async res => {
+		if (res.ok && (await res.text()) === '保存成功') {
+			savedRevision = submittedRevision;
+			showToast('配置已保存，可在客户端更新订阅');
 			if (editRevision === submittedRevision) {
 				statusElem.textContent = '✓ 已保存 (' + new Date().toLocaleTimeString() + ')';
 				statusElem.className = 'save-status is-success';
@@ -5295,7 +5405,7 @@ function saveData() {
 				statusElem.className = 'save-status is-dirty';
 			}
 		} else {
-			throw new Error('HTTP ' + res.status);
+			throw new Error(res.ok ? '未收到保存确认，请刷新管理页' : 'HTTP ' + res.status);
 		}
 	}).catch(err => {
 		showToast('❌ 保存失败: ' + err.message);

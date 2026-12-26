@@ -262,6 +262,7 @@ proxies:
 
 test('Worker fetch handler - Clash and Base64 routing', async () => {
     const mockEnv = {
+        SUBCONFIG: '[custom]\nruleset=节点选择,[]FINAL', OVERRIDE: 'none',
         TOKEN: 'mytesttoken',
         LINK: 'trojan://testpwd@1.2.3.4:443?sni=test.com#HK-01'
     };
@@ -474,7 +475,7 @@ test('Web UI rendering and KV configuration persistence', async () => {
     assert.ok(html.includes('一键导入'));
     assert.ok(html.includes('去重整理'));
 
-    // 2. POST request to save LINK.txt and CONFIG.txt
+    // 2. A multi-field save commits a single configuration snapshot.
     const savePayload = {
         link: 'trojan://pwd1@1.1.1.1:443#Node1\ntrojan://pwd2@2.2.2.2:443#Node2',
         subConfig: 'https://example.com/custom.ini'
@@ -489,8 +490,8 @@ test('Web UI rendering and KV configuration persistence', async () => {
     }), mockEnv);
     assert.equal(resPost.status, 200);
     assert.equal(await resPost.text(), '保存成功');
-    assert.equal(kvStore.get('LINK.txt'), savePayload.link);
-    assert.equal(kvStore.get('CONFIG.txt'), savePayload.subConfig);
+    assert.equal(kvStore.size, 1);
+    assert.deepEqual(JSON.parse(kvStore.get('settings.v1.json')), savePayload);
 });
 
 test('applyGhProxy accelerates raw.githubusercontent.com URLs', () => {
@@ -602,7 +603,12 @@ custom_proxy_group=漏网之鱼\`select\`[]节点选择\`[]全球直连
     assert.ok(!aiTest.proxies.includes('DIRECT'), 'AI自动测速中不应包含 DIRECT');
 });
 
-test('Rule relay endpoint (/rule) handles authorization, failover and edge caching', async () => {
+test('Rule relay endpoint (/rule) handles authorization, failover and caching', async t => {
+    if (process.env.SUB_LIVE_TESTS !== '1') {
+        t.mock.method(globalThis, 'fetch', async url => String(url).startsWith('https://raw.githubusercontent.com/')
+            ? new Response('', { status: 503 })
+            : new Response('DOMAIN-SUFFIX,example.com'));
+    }
     const mockEnv = {
         TOKEN: 'mytesttoken',
         GUESTTOKEN: 'myguesttoken'
@@ -657,7 +663,7 @@ test('Web UI includes GHPROXY settings and persists to KV', async () => {
     assert.ok(pageHtml.includes('ghProxySelect'), '必须包含规则集加速选择器');
     assert.ok(pageHtml.includes('规则集加速与容灾中继'), '页面必须包含容灾中继卡片');
 
-    // 2. POST 保存 GHPROXY 配置 -> 写入 KV GHPROXY.txt
+    // 2. POST 保存 GHPROXY 配置
     const savePayload = {
         link: 'trojan://p@1.1.1.1:443#Test',
         subConfig: 'https://raw.githubusercontent.com/test/my.ini',
@@ -669,7 +675,7 @@ test('Web UI includes GHPROXY settings and persists to KV', async () => {
         headers: { 'Content-Type': 'application/json' }
     }), mockEnv);
     assert.equal(resSave.status, 200);
-    assert.equal(kvStore.get('GHPROXY.txt'), 'worker');
+    assert.equal(JSON.parse(kvStore.get('settings.v1.json')).ghProxy, 'worker');
 });
 
 test('Rule list adapters: cleanTextRuleList and convertRuleListToYaml', () => {
@@ -902,7 +908,7 @@ tun:
     assert.ok(idxCn < idxMatch, 'MATCH must follow GEOIP');
 });
 
-test('Web UI includes OVERRIDE settings and persists OVERRIDE.txt to KV', async () => {
+test('Web UI includes OVERRIDE settings and persists overrides to KV', async () => {
     const kvStore = new Map();
     const mockEnv = {
         TOKEN: 'mytesttoken',
@@ -922,7 +928,7 @@ test('Web UI includes OVERRIDE settings and persists OVERRIDE.txt to KV', async 
     assert.ok(pageHtml.includes('overrideInput'), '页面必须包含 overrideInput 输入框');
     assert.ok(pageHtml.includes('applyOverridePreset'), '页面必须包含 applyOverridePreset 预设切换函数');
 
-    // 2. POST 保存 OVERRIDE 配置 -> 写入 KV OVERRIDE.txt
+    // 2. POST 保存 OVERRIDE 配置
     const savePayload = {
         link: 'trojan://p@1.1.1.1:443#Test',
         subConfig: 'https://raw.githubusercontent.com/test/my.ini',
@@ -935,11 +941,12 @@ test('Web UI includes OVERRIDE settings and persists OVERRIDE.txt to KV', async 
         headers: { 'Content-Type': 'application/json' }
     }), mockEnv);
     assert.equal(resSave.status, 200);
-    assert.equal(kvStore.get('OVERRIDE.txt'), 'https://raw.githubusercontent.com/xiaopowanyi/Base/refs/heads/main/override.yaml');
+    assert.equal(JSON.parse(kvStore.get('settings.v1.json')).override, savePayload.override);
 });
 
 test('Worker fetch endpoint handles ?override= query and ?override=none correctly', async () => {
     const mockEnv = {
+        SUBCONFIG: '[custom]\nruleset=节点选择,[]FINAL',
         TOKEN: 'mytesttoken',
         LINK: 'trojan://password@1.1.1.1:443#HK-Trojan',
         OVERRIDE: 'none' // 禁用全局覆盖以便测试独立参数
@@ -1285,6 +1292,7 @@ ${trojanYaml}
 
 test('cfip:// directive expands CDN nodes for both Clash and Base64/Loon while preserving SNI/Host/ALPN', async () => {
     const mockEnv = {
+        SUBCONFIG: '[custom]\nruleset=节点选择,[]FINAL',
         TOKEN: 'cfiptoken',
         OVERRIDE: 'none',
         LINK: [
@@ -1347,6 +1355,7 @@ test('cfip:// directive expands CDN nodes for both Clash and Base64/Loon while p
 
     // 4. Pipe character '|' inside cfip:// regex matcher must NOT be split by parseTextLines
     const regexEnv = {
+        SUBCONFIG: '[custom]\nruleset=节点选择,[]FINAL',
         TOKEN: 'cfipregex',
         OVERRIDE: 'none',
         LINK: [

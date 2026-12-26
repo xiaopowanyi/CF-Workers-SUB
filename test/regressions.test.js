@@ -55,25 +55,49 @@ test('Malformed JSON and non-string configuration values are rejected before any
 });
 
 test('A KV save failure returns an error without writing the JSON envelope as node data', async () => {
-    const { env, writes, store } = environment([['LINK.txt', 'original']], async key => {
-        if (key === 'CONFIG.txt') throw new Error('Storage unavailable');
+    const { env, writes, store } = environment([['LINK.txt', 'original'], ['CONFIG.txt', 'old.ini']], async () => {
+        throw new Error('Storage unavailable');
     });
     const body = JSON.stringify({ link: 'replacement', subConfig: 'https://example.com/rules.ini' });
     const response = await worker.fetch(request('/admin', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body
     }), env);
     assert.equal(response.status, 500);
-    assert.ok(!writes.some(([key, value]) => key === 'LINK.txt' && value === body));
-    assert.notEqual(store.get('LINK.txt'), body);
+    assert.equal(writes.length, 1);
+    assert.equal(store.get('LINK.txt'), 'original');
+    assert.equal(store.get('CONFIG.txt'), 'old.ini');
+    assert.equal(store.has('settings.v1.json'), false);
 });
 
 test('Plain text node saves remain supported and guest writes are forbidden', async () => {
     const { env, store } = environment();
     const body = 'trojan://example@server.example.com:443#Node';
     assert.equal((await worker.fetch(request('/admin', { method: 'POST', body }), env)).status, 200);
-    assert.equal(store.get('LINK.txt'), body);
+    assert.equal(JSON.parse(store.get('settings.v1.json')).link, body);
     assert.equal((await worker.fetch(request('/guest', { method: 'POST', body: 'changed' }), env)).status, 403);
-    assert.equal(store.get('LINK.txt'), body);
+    assert.equal(JSON.parse(store.get('settings.v1.json')).link, body);
+});
+
+test('A single snapshot migrates legacy fields and preserves multiline settings on partial saves', async () => {
+    const ini = '[custom]\nruleset=DIRECT,[]FINAL';
+    const yaml = 'dns:\n  enable: false';
+    const { env, writes, store } = environment([['/LINK.txt', 'trojan://demo@a.example:443#A'], ['CONFIG.txt', ini], ['OVERRIDE.txt', yaml]]);
+    const page = await (await worker.fetch(request(), env)).text();
+    for (const text of [ini, yaml]) assert.ok(page.includes(text + '</textarea>'));
+    assert.equal(writes.length, 0);
+    const save = body => worker.fetch(request('/admin?override=none', { method: 'POST', body }), env);
+    assert.equal((await save(JSON.stringify({ghProxy: 'direct'}))).status, 200);
+    assert.equal(writes.length, 1);
+    assert.deepEqual(JSON.parse(store.get('settings.v1.json')), {
+        link: store.get('/LINK.txt'), subConfig: ini, override: yaml, ghProxy: 'direct'
+    });
+    assert.equal((await save('trojan://demo@b.example:443#B')).status, 200);
+    const config = parseYaml(await (await worker.fetch(request('/admin?clash'), env)).text());
+    assert.equal(config.proxies[0].name, 'B');
+    assert.equal(config.dns.enable, false);
+    assert.equal(config.rules.at(-1), 'MATCH,DIRECT');
+    assert.equal((await save('')).status, 200);
+    assert.equal(await (await worker.fetch(request('/admin?b64'), env)).text(), '');
 });
 
 test('Dashboard escapes stored markup, quoted attributes and embedded script delimiters', async () => {
