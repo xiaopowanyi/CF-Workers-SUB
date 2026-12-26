@@ -4429,7 +4429,7 @@ function renderKVPage(request, env, content, guest, currentSubConfig, currentGhP
 		.dashboard [hidden] { display: none !important; }
 		.dashboard .ui-icon { width: 18px; height: 18px; flex: 0 0 auto; }
 		.dashboard :is(section, div)[id] { scroll-margin-top: 24px; }
-		.dashboard .dashboard-header { display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 24px; height: 83px; padding: 0; margin: 0 0 28px; background: transparent; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; box-shadow: none; }
+		.dashboard .dashboard-header { position: sticky; top: 0; z-index: 15; display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 24px; height: 75px; padding: 0 18px; margin: 0 -18px 28px; background: color-mix(in srgb, var(--bg) 92%, transparent); border: 0; border-bottom: 1px solid var(--border); border-radius: 0; box-shadow: none; backdrop-filter: blur(14px); }
 		.dashboard-brand { display: flex; align-items: center; gap: 11px; color: var(--text-main); text-decoration: none; font-size: 15px; font-weight: 700; letter-spacing: -.25px; }
 		.dashboard-brand > span:last-child { display: grid; gap: 1px; }
 		.dashboard-brand small { color: var(--text-muted); font-size: 10px; font-weight: 400; letter-spacing: .6px; }
@@ -4460,7 +4460,7 @@ function renderKVPage(request, env, content, guest, currentSubConfig, currentGhP
 		.dashboard .tab-btn { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; gap: 6px; min-height: 30px; padding: 5px 12px; font-size: 11px; text-align: center; border-radius: 5px; }
 		.dashboard .tab-btn .ui-icon { width: 13px; height: 13px; }
 		.dashboard .tab-btn.active { color: var(--primary); box-shadow: 0 1px 4px #0f172a0d; }
-		.dashboard .tab-panel:not([hidden]) { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+		.dashboard .tab-panel:not([hidden]) { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 14px; }
 		.dashboard .link-row { gap: 0; min-width: 0; padding: 17px; margin: 0; border-radius: 10px; background: var(--card-bg); }
 		.dashboard .link-row-featured { border-color: #b9e1cd; background: linear-gradient(180deg, #f6fcf8, var(--card-bg) 65%); }
 		.dashboard .link-info { flex-wrap: nowrap; align-items: center; margin-bottom: 12px; }
@@ -4471,7 +4471,7 @@ function renderKVPage(request, env, content, guest, currentSubConfig, currentGhP
 		.subscription-title { margin: 0; font-size: 14px; font-weight: 650; letter-spacing: -.1px; }
 		.subscription-desc { margin: 5px 0 14px; color: var(--text-muted); font-size: 10px; line-height: 1.6; }
 		.dashboard .link-input-group { align-items: stretch; flex-direction: column; gap: 11px; }
-		.dashboard .link-text { width: 100%; flex: auto; padding: 8px 9px; min-height: 33px; background: var(--surface-soft); border-radius: 6px; font-size: 10px; color: #64748b; white-space: nowrap; user-select: all; }
+		.dashboard .link-text { width: 100%; flex: auto; padding: 8px 9px; min-height: 33px; background: var(--surface-soft); border-radius: 6px; font-size: 10px; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: all; }
 		.dashboard .link-input-group .btn-group { display: flex; width: 100%; flex-wrap: nowrap; gap: 7px; }
 		.dashboard .link-input-group .btn-group .btn { flex: 1 1 auto; min-height: 32px; justify-content: center; white-space: nowrap; font-size: 10px; padding: 6px 8px; }
 		.dashboard .link-input-group .btn-group .btn-primary { color: #475569; background: var(--card-bg); border-color: var(--border); }
@@ -4517,7 +4517,7 @@ function renderKVPage(request, env, content, guest, currentSubConfig, currentGhP
 		.node-help-content strong { display: block; color: #526172; font-weight: 500; }
 		.node-help-content code { display: block; margin: 5px 0; padding: 8px 10px; background: var(--surface-soft); border: 1px solid var(--border); border-radius: 6px; overflow-wrap: anywhere; font: 11px/1.7 var(--font-mono); }
 		.node-help-content code:only-child { display: inline; }
-		.dashboard .action-bar { position: fixed; z-index: 20; left: 50%; bottom: 17px; transform: translateX(-50%); width: min(1200px, calc(100% - 48px)); display: flex; flex-direction: row; align-items: center; justify-content: space-between; flex-wrap: nowrap; gap: 16px; margin: 0; padding: 13px 20px; border: 1px solid var(--border); border-radius: 11px; background: var(--card-bg); box-shadow: 0 6px 24px #0f172a0d; }
+		.dashboard .action-bar { position: fixed; z-index: 20; left: 50%; bottom: 17px; transform: translateX(-50%); width: min(1200px, calc(100% - 48px)); display: flex; flex-direction: row; align-items: center; justify-content: space-between; flex-wrap: nowrap; gap: 16px; margin: 0; padding: 13px 20px; border: 1px solid var(--border); border-radius: 11px; background: color-mix(in srgb, var(--card-bg) 94%, transparent); box-shadow: 0 8px 28px #0f172a14; backdrop-filter: blur(14px); }
 		.save-summary { display: grid; gap: 2px; min-width: 0; }
 		.dashboard .save-status { color: #526172; min-height: 0; font-size: 11px; }
 		.dashboard .save-status.is-dirty { color: var(--status-warning); }
@@ -4529,7 +4529,7 @@ function renderKVPage(request, env, content, guest, currentSubConfig, currentGhP
 		.dashboard .save-btn:hover { background: #047857; transform: none; opacity: 1; }
 		.dashboard-footer { display: flex; align-items: center; justify-content: space-between; padding: 19px 2px 0; color: #9aa6b3; font-size: 10px; }
 		body:has(> .dashboard):not(:has(dialog[open])) > .toast { bottom: calc(102px + env(safe-area-inset-bottom, 0px)); }
-		.dashboard :is(a, summary):focus-visible { outline: 3px solid #05966960; outline-offset: 4px; border-radius: 5px; }
+		.dashboard :is(a, summary, button, input, select, textarea):focus-visible { outline: 3px solid #05966970; outline-offset: 3px; border-radius: 5px; }
 		.dashboard .card-title { font-size: 15px; }
 		.dashboard .card-subtitle { font-size: 11px; }
 		.dashboard .subtitle { font-size: 13px; }
@@ -4559,11 +4559,12 @@ function renderKVPage(request, env, content, guest, currentSubConfig, currentGhP
 		@media (max-width: 760px) {
 			body:has(> .dashboard) { padding: 0 16px; }
 			.dashboard { padding-bottom: 110px; }
-			.dashboard .dashboard-header { height: 70px; margin-bottom: 23px; gap: 12px; }
+			.dashboard .dashboard-header { height: 64px; margin: 0 -16px 23px; padding: 0 16px; gap: 12px; }
 			.dashboard-brand { font-size: 13px; }
 			.dashboard-brand small { font-size: 9px; }
-			.dashboard-nav { gap: 2px; }
-			.dashboard-nav a { padding: 7px 8px; font-size: 11px; }
+			.dashboard-nav { max-width: 58%; gap: 2px; overflow-x: auto; scrollbar-width: none; }
+			.dashboard-nav::-webkit-scrollbar { display: none; }
+			.dashboard-nav a { flex: 0 0 auto; padding: 7px 8px; font-size: 11px; }
 			.dashboard-format { display: none; }
 			.dashboard-intro { margin-bottom: 21px; }
 			.dashboard h1 { font-size: 24px; }
@@ -4605,7 +4606,9 @@ function renderKVPage(request, env, content, guest, currentSubConfig, currentGhP
 			.dashboard-footer { font-size: 9px; gap: 12px; }
 		}
 		@media (max-width: 420px) {
-			.dashboard-nav a { padding: 7px 5px; font-size: 10px; }
+			.dashboard .dashboard-header { gap: 8px; }
+			.dashboard-nav { max-width: 54%; }
+			.dashboard-nav a { padding: 7px 6px; font-size: 10px; }
 			.dashboard .logo-icon { width: 32px; height: 32px; flex-basis: 32px; border-radius: 8px; }
 			.dashboard-brand { gap: 8px; font-size: 12px; }
 			.dashboard .tab-btn { padding: 5px 9px; font-size: 10px; }
@@ -4624,6 +4627,9 @@ function renderKVPage(request, env, content, guest, currentSubConfig, currentGhP
 			.dashboard .btn-import, .dashboard .link-row-featured .subscription-tag { border-color: #23503e; }
 			.dashboard .btn-danger:hover { color: #fca5a5; background: #391e29; border-color: #7f1d1d; }
 			.dashboard .save-btn { color: #fff; }
+		}
+		@media (prefers-reduced-transparency: reduce) {
+			.dashboard .dashboard-header, .dashboard .action-bar { background: var(--card-bg); backdrop-filter: none; }
 		}
 
 		@media (prefers-reduced-motion: reduce) {
